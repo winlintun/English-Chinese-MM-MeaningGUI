@@ -17,8 +17,11 @@ import unicodedata
 import urllib.parse
 import urllib.request
 
-from PySide6.QtCore import QMarginsF, QSizeF, Qt, QEvent, QObject, QTimer, QUrl, Signal
-from PySide6.QtGui import QFont, QFontDatabase, QIcon, QKeySequence, QPageLayout, QPageSize, QPdfWriter, QShortcut, QTextDocument
+from PySide6.QtCore import QMarginsF, QSettings, QSizeF, Qt, QEvent, QObject, QTimer, QUrl, Signal
+from PySide6.QtGui import (
+    QColor, QFont, QFontDatabase, QIcon, QKeySequence, QPageLayout, QPageSize, QPalette,
+    QPdfWriter, QShortcut, QTextDocument,
+)
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton, QScrollArea,
@@ -83,25 +86,76 @@ HTTP_HEADERS = {
     "Accept-Language": "en-US,en;q=0.9",
 }
 
-COLORS = {
+# Two complete colour sets. Every key must exist in both palettes: the
+# stylesheet template, the runtime QPalette and the inline hint colours all
+# look colours up by key, so a missing key shows up as a literal "%(key)s".
+THEME_LIGHT = {
     "bg": "#f3f6fa",
     "header": "#13293d",
     "header_text": "#ffffff",
     "header_muted": "#b9c9d8",
     "accent": "#2a9d8f",
+    "accent_hover": "#0b5f59",
+    "accent_text": "#0b5f59",
+    "on_accent": "#ffffff",
     "card": "#ffffff",
     "border": "#d7e0e8",
     "text": "#22313f",
     "muted": "#64798e",
     "stripe": "#f7fafc",
-    "accent_dark": "#0b5f59",
+    "heading_text": "#13293d",
     "soft": "#e8eef3",
     "soft_hover": "#d6e1e9",
+    "selected": "#d8eeeb",
+    "selected_text": "#13293d",
     "danger": "#fbe9e7",
     "danger_text": "#a33a2b",
     "danger_hover": "#f4d5d0",
-    "selected": "#d8eeeb",
+    "danger_disabled": "#c9b3ae",
+    "scroll": "#e8eef3",
+    "scroll_handle": "#c2d0db",
+    "scroll_handle_hover": "#a9bccb",
+    "tooltip_bg": "#13293d",
+    "tooltip_text": "#ffffff",
 }
+
+# The black theme: near-black chrome, elevated grey cards, and the same teal
+# accent brightened so it stays legible on dark surfaces.
+THEME_BLACK = {
+    "bg": "#0b0b0c",
+    "header": "#000000",
+    "header_text": "#ffffff",
+    "header_muted": "#9aa3ab",
+    "accent": "#2a9d8f",
+    "accent_hover": "#34b8a7",
+    "accent_text": "#6fd8cb",
+    "on_accent": "#04110f",
+    "card": "#151517",
+    "border": "#2a2c30",
+    "text": "#e6e8ea",
+    "muted": "#9aa3ab",
+    "stripe": "#1a1b1e",
+    "heading_text": "#f2f4f6",
+    "soft": "#232529",
+    "soft_hover": "#2e3136",
+    "selected": "#1f3d39",
+    "selected_text": "#eafaf7",
+    "danger": "#3a1c18",
+    "danger_text": "#ff9d8c",
+    "danger_hover": "#4a2320",
+    "danger_disabled": "#7a5a54",
+    "scroll": "#1b1d20",
+    "scroll_handle": "#3a3e44",
+    "scroll_handle_hover": "#4d525a",
+    "tooltip_bg": "#202226",
+    "tooltip_text": "#f0f2f4",
+}
+
+THEMES = {"black": THEME_BLACK, "light": THEME_LIGHT}
+DEFAULT_THEME = "black"
+# ui/theme is persisted here, beside the database, so the choice travels with
+# the app data (and honours VOCAPP_DATA_DIR).
+SETTINGS_FILE = os.path.join(DATA_DIR, "vocapp.ini")
 
 MYANMAR_FONT_PRIORITY = (
     "Noto Sans Myanmar",
@@ -1208,28 +1262,36 @@ def _migrate_hanzi_sources(conn):
     print("Re-classified %d curated-but-empty hanzi row(s) as 'note'" % changed)
 
 
-STYLESHEET = """
+STYLESHEET_TEMPLATE = """
 QMainWindow, QDialog, #quizBody { background: %(bg)s; }
+QLabel { color: %(text)s; }
+QCheckBox { color: %(text)s; spacing: 6px; }
 
 #header { background: %(header)s; }
-#header QLabel { background: transparent; }
+/* Header labels default to the on-header colour so a new label can't end up
+   dark-on-dark. The two ID rules below are less specific than this one, so
+   they repeat the #header id to keep their own colours. */
+#header QLabel { background: transparent; color: %(header_text)s; }
 
-#titleLabel {
+#header #titleLabel {
     color: %(header_text)s;
     font-size: 22pt;
     font-weight: bold;
 }
 
-#subtitleLabel { color: %(header_muted)s; font-size: 10pt; }
+#header #subtitleLabel { color: %(header_muted)s; font-size: 10pt; }
 
 #chipLabel {
     background: %(accent)s;
-    color: #ffffff;
+    color: %(on_accent)s;
     font-weight: bold;
     font-size: 10pt;
     border-radius: 10px;
     padding: 4px 14px;
 }
+/* The header's blanket transparent-label rule would otherwise win on
+   specificity and drop the pill background. */
+#header #chipLabel { background: %(accent)s; color: %(on_accent)s; }
 
 #card {
     background: %(card)s;
@@ -1237,7 +1299,7 @@ QMainWindow, QDialog, #quizBody { background: %(bg)s; }
     border-radius: 6px;
 }
 
-#cardTitle { color: %(header)s; font-weight: bold; font-size: 10pt; }
+#cardTitle { color: %(heading_text)s; font-weight: bold; font-size: 10pt; }
 #sectionLabel { color: %(muted)s; font-weight: bold; font-size: 9pt; }
 #hintLabel { color: %(muted)s; font-size: 9pt; }
 #mutedLabel { color: %(muted)s; font-size: 10pt; }
@@ -1265,24 +1327,25 @@ QComboBox QAbstractItemView {
     background: %(card)s;
     color: %(text)s;
     selection-background-color: %(selected)s;
-    selection-color: %(header)s;
+    selection-color: %(selected_text)s;
 }
 
 #accentButton {
     background: %(accent)s;
-    color: #ffffff;
+    color: %(on_accent)s;
     border: none;
     border-radius: 4px;
     padding: 9px 16px;
     font-weight: bold;
     font-size: 10pt;
 }
-#accentButton:hover { background: %(accent_dark)s; }
-#accentButton:pressed { background: %(accent_dark)s; }
+#accentButton:hover { background: %(accent_hover)s; }
+#accentButton:pressed { background: %(accent_hover)s; }
+#accentButton:disabled { background: %(soft)s; color: %(muted)s; }
 
 #softButton {
     background: %(soft)s;
-    color: %(header)s;
+    color: %(heading_text)s;
     border: none;
     border-radius: 4px;
     padding: 9px 12px;
@@ -1301,7 +1364,7 @@ QComboBox QAbstractItemView {
 }
 #dangerButton:hover { background: %(danger_hover)s; }
 #dangerButton:pressed { background: %(danger_hover)s; }
-#dangerButton:disabled { color: #c9b3ae; }
+#dangerButton:disabled { color: %(danger_disabled)s; }
 
 QTreeWidget {
     background: %(card)s;
@@ -1314,11 +1377,11 @@ QTreeWidget {
 QTreeWidget::item { height: 32px; }
 QTreeWidget::item:selected {
     background: %(selected)s;
-    color: %(header)s;
+    color: %(selected_text)s;
 }
 QHeaderView::section {
     background: %(soft)s;
-    color: %(header)s;
+    color: %(heading_text)s;
     border: none;
     border-right: 1px solid %(border)s;
     padding: 7px 6px;
@@ -1330,16 +1393,16 @@ QHeaderView::section:hover { background: %(soft_hover)s; }
 #statusFrame { background: %(border)s; border: none; }
 #statusLabel { background: %(border)s; color: %(muted)s; font-size: 9pt; padding: 6px 24px; }
 
-#breakdownHeader { color: %(header)s; font-size: 16pt; font-weight: bold; }
-#wordMeaning { color: %(accent_dark)s; font-size: 11pt; font-weight: bold; }
+#breakdownHeader { color: %(heading_text)s; font-size: 16pt; font-weight: bold; }
+#wordMeaning { color: %(accent_text)s; font-size: 11pt; font-weight: bold; }
 #entryLabel { color: %(muted)s; font-weight: bold; font-size: 10pt; }
 #charCard {
     background: %(card)s;
     border: 1px solid %(border)s;
     border-radius: 6px;
 }
-#charHanzi { color: %(header)s; font-size: 20pt; font-weight: bold; background: transparent; }
-#charPinyin { color: %(accent_dark)s; font-size: 11pt; background: transparent; }
+#charHanzi { color: %(heading_text)s; font-size: 20pt; font-weight: bold; background: transparent; }
+#charPinyin { color: %(accent_text)s; font-size: 11pt; background: transparent; }
 #charEnglish { color: %(text)s; font-size: 10pt; background: transparent; }
 #charMyanmar { color: %(text)s; font-size: 11pt; font-weight: bold; background: transparent; }
 #charNote { color: %(muted)s; font-size: 9pt; background: transparent; }
@@ -1353,7 +1416,7 @@ QHeaderView::section:hover { background: %(soft_hover)s; }
 }
 #curatedChip {
     background: %(selected)s;
-    color: %(accent_dark)s;
+    color: %(accent_text)s;
     border-radius: 8px;
     padding: 2px 10px;
     font-size: 8pt;
@@ -1367,7 +1430,116 @@ QHeaderView::section:hover { background: %(soft_hover)s; }
     font-size: 8pt;
 }
 QScrollArea { background: %(bg)s; border: none; }
-""" % COLORS
+
+QScrollBar:vertical {
+    background: %(scroll)s;
+    width: 12px;
+    margin: 0;
+    border: none;
+}
+QScrollBar::handle:vertical {
+    background: %(scroll_handle)s;
+    min-height: 28px;
+    border-radius: 6px;
+}
+QScrollBar::handle:vertical:hover { background: %(scroll_handle_hover)s; }
+QScrollBar:horizontal {
+    background: %(scroll)s;
+    height: 12px;
+    margin: 0;
+    border: none;
+}
+QScrollBar::handle:horizontal {
+    background: %(scroll_handle)s;
+    min-width: 28px;
+    border-radius: 6px;
+}
+QScrollBar::handle:horizontal:hover { background: %(scroll_handle_hover)s; }
+QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; }
+QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
+
+QToolTip {
+    background: %(tooltip_bg)s;
+    color: %(tooltip_text)s;
+    border: 1px solid %(border)s;
+    padding: 4px 6px;
+}
+
+QMenu {
+    background: %(card)s;
+    color: %(text)s;
+    border: 1px solid %(border)s;
+}
+QMenu::item:selected { background: %(selected)s; color: %(selected_text)s; }
+"""
+
+
+def build_stylesheet(colors):
+    """Render the widget stylesheet for one palette (see THEMES)."""
+    return STYLESHEET_TEMPLATE % colors
+
+
+def build_palette(colors):
+    """Native-widget palette so unstyled Qt parts (tooltips, dialogs, the
+    combo-box arrow, message boxes) follow the active theme too."""
+    role = QPalette.ColorRole
+    palette = QPalette()
+    palette.setColor(role.Window, QColor(colors["bg"]))
+    palette.setColor(role.WindowText, QColor(colors["text"]))
+    palette.setColor(role.Base, QColor(colors["card"]))
+    palette.setColor(role.AlternateBase, QColor(colors["stripe"]))
+    palette.setColor(role.Text, QColor(colors["text"]))
+    palette.setColor(role.Button, QColor(colors["soft"]))
+    palette.setColor(role.ButtonText, QColor(colors["heading_text"]))
+    palette.setColor(role.BrightText, QColor(colors["header_text"]))
+    palette.setColor(role.Highlight, QColor(colors["accent"]))
+    palette.setColor(role.HighlightedText, QColor(colors["on_accent"]))
+    palette.setColor(role.ToolTipBase, QColor(colors["tooltip_bg"]))
+    palette.setColor(role.ToolTipText, QColor(colors["tooltip_text"]))
+    palette.setColor(role.PlaceholderText, QColor(colors["muted"]))
+    palette.setColor(role.Link, QColor(colors["accent_text"]))
+    for disabled_role in (role.WindowText, role.Text, role.ButtonText):
+        palette.setColor(QPalette.ColorGroup.Disabled, disabled_role, QColor(colors["muted"]))
+    return palette
+
+
+def apply_theme(app, name):
+    """Apply a named theme to the whole application and return its name."""
+    name = name if name in THEMES else DEFAULT_THEME
+    colors = THEMES[name]
+    app.setPalette(build_palette(colors))
+    app.setStyleSheet(build_stylesheet(colors))
+    return name
+
+
+def _settings_store():
+    return QSettings(SETTINGS_FILE, QSettings.Format.IniFormat)
+
+
+def load_theme_name():
+    """Read the saved theme, falling back to the default when unset/garbled."""
+    try:
+        name = _settings_store().value("ui/theme", DEFAULT_THEME)
+        # A comma in the raw INI value makes QSettings return a list, which
+        # would raise TypeError on the membership test.
+        return name if isinstance(name, str) and name in THEMES else DEFAULT_THEME
+    except Exception:
+        return DEFAULT_THEME
+
+
+def save_theme_name(name):
+    """Persist the theme choice; a read-only data dir only loses the setting."""
+    if name not in THEMES:
+        return
+    try:
+        store = _settings_store()
+        store.setValue("ui/theme", name)
+        store.sync()
+        # QSettings records write failures in its status instead of raising.
+        if store.status() != QSettings.Status.NoError:
+            print("Could not save the theme preference: %s" % store.status(), file=sys.stderr)
+    except OSError as exc:
+        print("Could not save the theme preference: %s" % exc, file=sys.stderr)
 
 
 EXPORT_HEADERS = ("ID", "English", "Chinese", "Category", "Myanmar")
@@ -1836,6 +2008,13 @@ class VocabApp(QMainWindow):
     def __init__(self):
         super().__init__()
         self.editing_id = None
+        self.theme_name = load_theme_name()
+        self._colors = THEMES[self.theme_name]
+        # main() applies the theme before building the window; this keeps any
+        # other entry point (and the headless smoke test) styled too.
+        app = QApplication.instance()
+        if app is not None:
+            self.theme_name = apply_theme(app, self.theme_name)
         self.sort_col = 0
         self.sort_desc = False
         self.known_categories = list(CATEGORIES)
@@ -1892,6 +2071,7 @@ class VocabApp(QMainWindow):
         QShortcut(QKeySequence("Ctrl+F"), self, activated=self.focus_search)
         QShortcut(QKeySequence("Escape"), self, activated=self.escape_search)
         QShortcut(QKeySequence("Ctrl+P"), self, activated=self.play_selected_sound)
+        QShortcut(QKeySequence("Ctrl+T"), self, activated=self.toggle_theme)
 
         self.reset_search(refresh=False)
         self._refresh_filter_options()
@@ -1912,11 +2092,39 @@ class VocabApp(QMainWindow):
         title_row.addWidget(QLabel("VocApp", objectName="titleLabel"))
         title_row.addWidget(self.word_count_label)
         title_row.addStretch(1)
+        self.theme_button = QPushButton(objectName="softButton")
+        self.theme_button.setToolTip("Switch between the black and light theme (Ctrl+T)")
+        self.theme_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.theme_button.clicked.connect(self.toggle_theme)
+        title_row.addWidget(self.theme_button)
         layout.addLayout(title_row)
 
         subtitle = QLabel("Build your vocabulary, one word at a time", objectName="subtitleLabel")
         layout.addWidget(subtitle)
+        self._sync_theme_button()
         return header
+
+    def _sync_theme_button(self):
+        """Label the toggle with the theme it switches TO."""
+        self.theme_button.setText(
+            "☀ Light theme" if self.theme_name == "black" else "☾ Black theme")
+
+    def toggle_theme(self):
+        self.set_theme("light" if self.theme_name == "black" else "black")
+
+    def set_theme(self, name):
+        if name not in THEMES:
+            return
+        self.theme_name = name
+        self._colors = THEMES[name]
+        app = QApplication.instance()
+        if app is not None:
+            apply_theme(app, name)
+        save_theme_name(name)
+        self._sync_theme_button()
+        # Inline hint colours were captured from the previous palette.
+        for hint in (self.mm_hint, self.cn_hint):
+            self._style_hint(hint)
 
     def _build_editor(self):
         card = QFrame(objectName="card")
@@ -2191,9 +2399,17 @@ class VocabApp(QMainWindow):
                 if self.filter_box.findText(cat) == -1:
                     self.filter_box.addItem(cat, cat)
 
-    def _set_hint(self, label, text, color):
+    def _set_hint(self, label, text, role=""):
+        """Set a form hint; ``role`` is a palette key so a theme switch can
+        recolour hints that are already showing."""
         label.setText(text)
-        label.setStyleSheet(f"color: {color};" if text else "")
+        label.setProperty("hintRole", role or "")
+        self._style_hint(label)
+
+    def _style_hint(self, label):
+        role = label.property("hintRole") or ""
+        color = self._colors.get(role, "")
+        label.setStyleSheet("color: %s;" % color if label.text() and color else "")
 
     def _english_changed(self, text):
         self._set_hint(self.mm_hint, "", "")
@@ -2228,9 +2444,9 @@ class VocabApp(QMainWindow):
         if needs_mm:
             local = os.path.isfile(ORNAGAI_DB)
             self._set_hint(self.mm_hint, "Searching dictionary…" if local
-                           else "Searching online…", COLORS["muted"])
+                           else "Searching online…", "muted")
         if needs_cn:
-            self._set_hint(self.cn_hint, "Searching online…", COLORS["muted"])
+            self._set_hint(self.cn_hint, "Searching online…", "muted")
         self.status_label.setText(f"Looking up “{eng}”…")
         threading.Thread(target=self._lookup_worker, args=(eng, needs_mm, needs_cn),
                          daemon=True).start()
@@ -2258,16 +2474,16 @@ class VocabApp(QMainWindow):
             self.ent_mm.setText(normalize_myanmar_text(mm))
             self._set_hint(self.mm_hint,
                            "Found offline ✓" if mm_source == "offline"
-                           else "Found online ✓", COLORS["accent_dark"])
+                           else "Found online ✓", "accent_text")
             filled.append("Myanmar")
         elif self.mm_hint.text().startswith("Searching "):
-            self._set_hint(self.mm_hint, "Not found — add manually", COLORS["danger_text"])
+            self._set_hint(self.mm_hint, "Not found — add manually", "danger_text")
         if cn and not self.ent_cn.text().strip():
             self.ent_cn.setText(normalize_chinese_entry(cn))
-            self._set_hint(self.cn_hint, "Found online ✓", COLORS["accent_dark"])
+            self._set_hint(self.cn_hint, "Found online ✓", "accent_text")
             filled.append("Chinese")
         elif self.cn_hint.text().startswith("Searching "):
-            self._set_hint(self.cn_hint, "Not found — add manually", COLORS["danger_text"])
+            self._set_hint(self.cn_hint, "Not found — add manually", "danger_text")
         if filled:
             self.status_label.setText(f"Auto-filled {' & '.join(filled)} for “{eng}”")
         else:
@@ -2607,7 +2823,7 @@ class VocabApp(QMainWindow):
             self.ent_cn.blockSignals(True)
             self.ent_cn.setText(cn)
             self.ent_cn.blockSignals(False)
-            self._set_hint(self.cn_hint, "Auto-converted to Traditional + pinyin ✓", COLORS["accent_dark"])
+            self._set_hint(self.cn_hint, "Auto-converted to Traditional + pinyin ✓", "accent_text")
         cat = self.normalize_category(self.combo_cat.currentText())
         if not eng or not mm:
             QMessageBox.warning(self, "Warning", "English and Myanmar text are required!")
@@ -3175,7 +3391,8 @@ def main():
         app.setWindowIcon(QIcon(icon_path))
     font_family = resolve_myanmar_font_family()
     app.setFont(build_ui_font(font_family))
-    app.setStyleSheet(STYLESHEET)
+    # VocabApp applies the saved theme (palette + stylesheet) before it builds
+    # any widget, so the window is themed from its first paint.
     window = VocabApp()
     window.show()
     sys.exit(app.exec())

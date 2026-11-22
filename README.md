@@ -103,6 +103,7 @@ Remove the menu entry with:
 6. Choose **Delete Selected** to remove selected words.
 7. Choose **Add Chinese to Selected** to add a Chinese definition to the selected row.
 8. Choose **Open Quiz**, then **Refresh Items** to display a new random set of up to 10 words from the selected category filter.
+9. Use the **☀ Light theme / ☾ Black theme** button in the header (or `Ctrl+T`) to switch themes. The choice is saved in `vocapp.ini` next to the database and restored on the next launch; the app starts in the black theme.
 
 ## Vocabulary by Category (data/vocab_by_category.csv)
 

@@ -29,6 +29,9 @@ vocabulary_backup.db.sha256
 # data, not committed; see README.md
 ornagai.db
 
+# Machine-local UI preferences (theme choice)
+vocapp.ini
+
 # Machine-local tool settings
 .qoder/
 
