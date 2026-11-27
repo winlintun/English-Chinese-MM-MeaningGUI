@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import unicodedata
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -48,8 +49,11 @@ DATA_DIR = os.environ.get("VOCAPP_DATA_DIR") or _APP_HOME
 _font_dirs = [os.path.join(BUNDLE_DIR, "fonts"), os.path.join(DATA_DIR, "fonts")]
 FONT_DIR = next((p for p in _font_dirs if os.path.isdir(p)), _font_dirs[0])
 DB_FILE = os.path.join(DATA_DIR, "vocabulary.db")
-SEARCH_PLACEHOLDER = "Search words…"
+SEARCH_PLACEHOLDER = "စာလုံးရှာဖွေရန်…"
 CATEGORIES = ("TOEIC", "TextBook")
+# Tree column headers in Myanmar (data values stay English).
+COLUMN_LABELS = {"id": "ID", "english": "အင်္ဂလိပ်", "chinese": "တရုတ်",
+                 "category": "အမျိုးအစား", "myanmar": "မြန်မာ", "sound": "အသံ"}
 
 MYORDBOK_URL = "https://myordbok.com/definition?q="
 # Pronunciation audio: the endpoint rejects requests without this Referer
@@ -548,13 +552,92 @@ def load_word_breakdown(word_id):
         conn.close()
 
 
-def _http_get(url, timeout=10):
+def _http_get(url, timeout=10, attempts=3):
+    """GET ``url`` with a small retry/backoff.
+
+    One slow or flaky response no longer discards a whole lookup: network
+    errors, timeouts and HTTP 5xx are retried with 0.5s/1s delays; 4xx is a
+    real answer from the site and is raised immediately."""
     scheme = urllib.parse.urlparse(url).scheme
     if scheme not in ("http", "https"):
         raise ValueError("Only http/https URLs are allowed")
     req = urllib.request.Request(url, headers=HTTP_HEADERS)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read().decode("utf-8", "replace")
+    attempts = max(1, attempts)
+    last_error = None
+    for attempt in range(attempts):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as exc:
+            if exc.code < 500:
+                raise
+            last_error = exc
+        except urllib.error.URLError as exc:
+            last_error = exc
+        if attempt + 1 < attempts:
+            time.sleep(min(0.5 * (2 ** attempt), 2.0))
+    raise last_error
+
+
+# Unambiguous Zawgyi indicators that never appear in valid Unicode Burmese:
+#  - syllable-initial E vowel (U+1031) or medials (U+103B–U+103E), which
+#    Zawgyi stores visually BEFORE the consonant instead of logically AFTER;
+#  - E vowel (U+1031) followed by a medial (Unicode always puts medials first);
+#  - Zawgyi-only codepoints (U+1060–U+1097: ra/kinzi/aukmyit/stacked forms);
+#  - virama (U+1039) not followed by a consonant (Zawgyi uses U+1039 for asat).
+_ZAWGYI_RE = re.compile(
+    r"(?:^|[\s(\['\"/,၊။\-])[\u1031\u103b-\u103e]"
+    r"|\u1031[\u103b-\u103e]"
+    r"|[\u1060-\u1097]"
+    r"|\u1039(?:$|[^\u1000-\u1021])"
+)
+
+
+def looks_like_zawgyi(text):
+    """True when Myanmar ``text`` is probably Zawgyi-encoded.
+
+    Detection only — converting stays a manual step (done by the user's
+    keyboard/converter) because a half-converted gloss is worse than a
+    blocked one."""
+    return bool(_ZAWGYI_RE.search(text or ""))
+
+
+def like_pattern(value):
+    """LIKE pattern wrapping ``value``; % and _ are escaped as literals.
+
+    A literal % in a word must not match everything, and a bare % must not
+    match nothing."""
+    escaped = value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
+def search_clauses(term):
+    """(sql, params) matching ``term`` across the word fields AND the
+    per-character Myanmar glosses — searching "အောင်မြင်မှု" finds 成績
+    via 績 (feature-do.md §12 Q4).
+
+    Word level: english / myanmar / category / chinese. Character level:
+    word_chars.myanmar (the snapshot shown in the dialog) and hanzi.myanmar
+    (the shared dictionary). The library stores Traditional Chinese, so the
+    Simplified spelling is always searched too."""
+    chinese_variants = [term]
+    converted = _simplified_to_traditional(term)
+    if converted != term:
+        chinese_variants.append(converted)
+    chinese_alts = " OR ".join(["chinese LIKE ? ESCAPE '\\'"] * len(chinese_variants))
+    clause = (
+        "(english LIKE ? ESCAPE '\\' OR myanmar LIKE ? ESCAPE '\\' "
+        "OR category LIKE ? ESCAPE '\\' OR %s "
+        "OR words.id IN (SELECT word_id FROM word_chars "
+        "WHERE myanmar LIKE ? ESCAPE '\\') "
+        "OR words.id IN (SELECT c2.word_id FROM word_chars c2 "
+        "JOIN hanzi h ON h.hanzi = c2.hanzi "
+        "WHERE h.myanmar LIKE ? ESCAPE '\\'))"
+    ) % chinese_alts
+    params = [like_pattern(term)] * 3
+    params.extend(like_pattern(variant) for variant in chinese_variants)
+    params.extend([like_pattern(term)] * 2)
+    return clause, params
 
 
 def _strip_tags(fragment):
@@ -1403,6 +1486,7 @@ QHeaderView::section:hover { background: %(soft_hover)s; }
 }
 #charHanzi { color: %(heading_text)s; font-size: 20pt; font-weight: bold; background: transparent; }
 #charPinyin { color: %(accent_text)s; font-size: 11pt; background: transparent; }
+#charSimplified { color: %(muted)s; font-size: 9pt; background: transparent; }
 #charEnglish { color: %(text)s; font-size: 10pt; background: transparent; }
 #charMyanmar { color: %(text)s; font-size: 11pt; font-weight: bold; background: transparent; }
 #charNote { color: %(muted)s; font-size: 9pt; background: transparent; }
@@ -1687,7 +1771,7 @@ class ChineseBreakdownDialog(QDialog):
         self._mode = mode or "auto"
         self._entries = entries
         self._rows = rows
-        self._sources = self._load_sources()
+        self._sources, self._simplified = self._load_hanzi_meta()
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 16, 20, 16)
@@ -1704,11 +1788,11 @@ class ChineseBreakdownDialog(QDialog):
         toggle_row = QHBoxLayout()
         toggle_row.setSpacing(8)
         if word_id:
-            self.whole_toggle = QCheckBox("Show as one word (မခွဲဘဲ ပြရန်)")
+            self.whole_toggle = QCheckBox("တစ်လုံးတည်း ပြမည် (မခွဲဘဲ)")
             self.whole_toggle.setChecked(self._mode == "whole")
             self.whole_toggle.toggled.connect(self._set_mode)
             toggle_row.addWidget(self.whole_toggle)
-            rebuild_btn = QPushButton("Rebuild breakdown", objectName="softButton")
+            rebuild_btn = QPushButton("ပြန်တည်ဆောက်မည်", objectName="softButton")
             rebuild_btn.clicked.connect(self._rebuild)
             toggle_row.addWidget(rebuild_btn)
         toggle_row.addStretch(1)
@@ -1735,18 +1819,22 @@ class ChineseBreakdownDialog(QDialog):
 
     # -- data -----------------------------------------------------------
 
-    def _load_sources(self):
-        """hanzi char -> source, so glosses can be marked auto vs curated."""
+    def _load_hanzi_meta(self):
+        """hanzi char -> (source, simplified) maps for breakdown cards."""
         sources = {}
+        simplified = {}
         if not self._rows:
-            return sources
+            return sources, simplified
         conn = sqlite3.connect(DB_FILE)
         try:
-            for hanzi, source in conn.execute("SELECT hanzi, source FROM hanzi"):
+            for hanzi, source, simp in conn.execute(
+                    "SELECT hanzi, source, simplified FROM hanzi"):
                 sources[hanzi] = source or ""
+                if simp and simp != hanzi:
+                    simplified[hanzi] = simp
         finally:
             conn.close()
-        return sources
+        return sources, simplified
 
     def _reload(self):
         if not self._word_id:
@@ -1756,7 +1844,7 @@ class ChineseBreakdownDialog(QDialog):
             return
         (self._chinese, self._word_myanmar, self._mode,
          self._entries, self._rows) = data
-        self._sources = self._load_sources()
+        self._sources, self._simplified = self._load_hanzi_meta()
         self._populate()
 
     # -- persistence ----------------------------------------------------
@@ -1798,6 +1886,12 @@ class ChineseBreakdownDialog(QDialog):
         myanmar = normalize_myanmar_text(myanmar)
         if myanmar == "-":
             myanmar = ""
+        if myanmar and looks_like_zawgyi(myanmar):
+            QMessageBox.warning(
+                self, "Zawgyi မထောက်ပံ့ပါ",
+                "မြန်မာစာသည် Zawgyi ပုံစံဖြင့် ရေးထားနေနိုင်သည် — Unicode "
+                "စာလုံးများသာ သိမ်းဆည်းနိုင်ပါသည်။")
+            return
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         busy = True
         conn = None
@@ -1856,7 +1950,7 @@ class ChineseBreakdownDialog(QDialog):
             QApplication.restoreOverrideCursor()
             busy = False
             QMessageBox.critical(
-                self, "Save failed", f"Could not save the gloss:\n{exc}")
+                self, "သိမ်းမရပါ", f"အဓိပ္ပာယ် မသိမ်းနိုင်ပါ —\n{exc}")
             return
         finally:
             if conn is not None:  # only if sqlite3.connect itself raised
@@ -1867,9 +1961,9 @@ class ChineseBreakdownDialog(QDialog):
             # Nothing was written (see above) — say so instead of
             # silently dropping the user's "no gloss" action.
             QMessageBox.information(
-                self, "Nothing to change",
-                "%s is not in the character dictionary, so there is no "
-                "gloss to block — no change was saved." % char)
+                self, "ပြောင်းလဲရန် မရှိ",
+                "%s သည် စာလုံးအဘိဓာန်တွင် မရှိ — ပိတ်ရန် အဓိပ္ပာယ်လည်း မရှိ၍ "
+                "မည်သည့်ပြောင်းလဲမှုမှ မသိမ်းဆည်းပါ။" % char)
             return
         self._sources[char] = gloss_source
         self._reload()
@@ -1883,7 +1977,7 @@ class ChineseBreakdownDialog(QDialog):
             if widget:
                 widget.deleteLater()
         if not self._rows:
-            empty = QLabel("—\nNo character breakdown for this word.", objectName="mutedValue")
+            empty = QLabel("—\nဤစကားလုံးအတွက် စာလုံးလိုက် အဓိပ္ပာယ် မရှိပါ။", objectName="mutedValue")
             empty.setWordWrap(True)
             empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
             self.cards_layout.insertWidget(0, empty)
@@ -1917,6 +2011,11 @@ class ChineseBreakdownDialog(QDialog):
 
         pinyin_label = QLabel(pinyin or "—", objectName="charPinyin")
         grid.addWidget(pinyin_label, 0, 1)
+        simplified = self._simplified.get(hanzi, "")
+        if simplified:
+            simp_label = QLabel("簡 %s" % simplified, objectName="charSimplified")
+            simp_label.setToolTip("Simplified Chinese (အတိုကောက် တရုတ်စာ)")
+            grid.addWidget(simp_label, 1, 1)
         english_label = QLabel(english or "—",
                                objectName="charEnglish" if english else "mutedValue")
         english_label.setWordWrap(True)
@@ -1936,23 +2035,23 @@ class ChineseBreakdownDialog(QDialog):
         source = self._sources.get(hanzi, "")
         if editable:
             if source == "curated":
-                chip = QLabel("curated", objectName="curatedChip")
+                chip = QLabel("စိစစ်ပြီး", objectName="curatedChip")
             elif source == "tombstone":
-                chip = QLabel("no gloss", objectName="blankChip")
-                chip.setToolTip("Intentionally blank — type a gloss and press "
-                                "Enter to restore one.")
+                chip = QLabel("အဓိပ္ပာယ်မရှိ", objectName="blankChip")
+                chip.setToolTip("ရည်ရွယ်ချက်ဖြင့် ချန်ထားခြင်း — ပြန်ဖြည့်လိုပါက "
+                                "အဓိပ္ပာယ်ရိုက်၍ Enter နှိပ်ပါ။")
             elif source == "note" and not myanmar:
-                chip = QLabel("note", objectName="blankChip")
-                chip.setToolTip("Note-only row — still eligible for "
-                                "auto-suggestion.")
+                chip = QLabel("မှတ်ချက်", objectName="blankChip")
+                chip.setToolTip("မှတ်ချက်ချည်းသာ — အလိုအလျောက် အကြံပြုမှု "
+                                "ဆက်ရရှိနိုင်သည်။")
             else:
-                chip = QLabel("auto", objectName="autoChip")
+                chip = QLabel("အလိုအလျောက်", objectName="autoChip")
             chips.addWidget(chip)
         chips.addStretch(1)
         if editable:
             edit_btn = QPushButton("✎", objectName="softButton")
             edit_btn.setFixedWidth(40)
-            edit_btn.setToolTip("Fix the Myanmar meaning of this character")
+            edit_btn.setToolTip("ဤစာလုံး၏ မြန်မာအဓိပ္ပာယ် ပြင်ဆင်ရန်")
             edit_btn.clicked.connect(
                 lambda _=False, ch=hanzi, current=myanmar: self._open_editor(card, ch, current))
             chips.addWidget(edit_btn)
@@ -1971,8 +2070,8 @@ class ChineseBreakdownDialog(QDialog):
         row.setSpacing(6)
         field = QLineEdit(current)
         field.setPlaceholderText("မြန်မာ အဓိပ္ပာယ် ရေးပါ…")
-        save_btn = QPushButton("Save", objectName="accentButton")
-        cancel_btn = QPushButton("Cancel", objectName="softButton")
+        save_btn = QPushButton("သိမ်းမည်", objectName="accentButton")
+        cancel_btn = QPushButton("ပယ်ဖျက်", objectName="softButton")
         row.addWidget(field, 1)
         row.addWidget(save_btn)
         row.addWidget(cancel_btn)
@@ -2046,14 +2145,14 @@ class VocabApp(QMainWindow):
             self._audio_output = QAudioOutput(self)
             self._media_player.setAudioOutput(self._audio_output)
 
-        self.setWindowTitle("VocApp | Vocabulary Workspace")
+        self.setWindowTitle("VocApp | စကားလုံး စုစည်းမှု")
         self.resize(1060, 700)
         self.setMinimumSize(700, 480)
 
-        self.word_count_label = QLabel("0 words")
+        self.word_count_label = QLabel("စကားလုံး 0 လုံး")
         self.word_count_label.setObjectName("chipLabel")
 
-        self.status_label = QLabel("Ready — tap the Chinese column to see the character breakdown")
+        self.status_label = QLabel("အဆင်သင့် — စာလုံးလိုက် အဓိပ္ပာယ်ကြည့်ရန် တရုတ်ကော်လံကို နှိပ်ပါ")
         self.status_label.setTextFormat(Qt.TextFormat.PlainText)
 
         central = QWidget()
@@ -2093,13 +2192,13 @@ class VocabApp(QMainWindow):
         title_row.addWidget(self.word_count_label)
         title_row.addStretch(1)
         self.theme_button = QPushButton(objectName="softButton")
-        self.theme_button.setToolTip("Switch between the black and light theme (Ctrl+T)")
+        self.theme_button.setToolTip("အမှောင်နှင့် အလင်း အသွင်အပြင် ပြောင်းရန် (Ctrl+T)")
         self.theme_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.theme_button.clicked.connect(self.toggle_theme)
         title_row.addWidget(self.theme_button)
         layout.addLayout(title_row)
 
-        subtitle = QLabel("Build your vocabulary, one word at a time", objectName="subtitleLabel")
+        subtitle = QLabel("စကားလုံးတစ်လုံးချင်း စုဆောင်းပါ", objectName="subtitleLabel")
         layout.addWidget(subtitle)
         self._sync_theme_button()
         return header
@@ -2107,7 +2206,7 @@ class VocabApp(QMainWindow):
     def _sync_theme_button(self):
         """Label the toggle with the theme it switches TO."""
         self.theme_button.setText(
-            "☀ Light theme" if self.theme_name == "black" else "☾ Black theme")
+            "☀ အလင်းအသွင်အပြင်" if self.theme_name == "black" else "☾ အမှောင်အသွင်အပြင်")
 
     def toggle_theme(self):
         self.set_theme("light" if self.theme_name == "black" else "black")
@@ -2141,7 +2240,7 @@ class VocabApp(QMainWindow):
         form.setVerticalSpacing(8)
         inner.addLayout(form, 3)
 
-        for col, text in enumerate(("English", "Myanmar", "Chinese (optional)", "Category")):
+        for col, text in enumerate(("အင်္ဂလိပ်", "မြန်မာ", "တရုတ် (ရွေးချယ်)", "အမျိုးအစား")):
             label = QLabel(text, objectName="sectionLabel")
             form.addWidget(label, 0, col)
 
@@ -2154,7 +2253,7 @@ class VocabApp(QMainWindow):
         # (plays the stored MP3 when available, fetches online otherwise).
         self.eng_sound_btn = QPushButton("🔊", objectName="softButton")
         self.eng_sound_btn.setFixedWidth(44)
-        self.eng_sound_btn.setToolTip("Play pronunciation of this word (Ctrl+P)")
+        self.eng_sound_btn.setToolTip("ဤစကားလုံး၏ အသံထွက် နားထောင်ရန် (Ctrl+P)")
         self.eng_sound_btn.setEnabled(False)
         self.eng_sound_btn.clicked.connect(self.play_editor_sound)
         eng_holder = QWidget()
@@ -2168,7 +2267,7 @@ class VocabApp(QMainWindow):
         # breakdown before the word is even saved.
         self.cn_breakdown_btn = QPushButton("字", objectName="softButton")
         self.cn_breakdown_btn.setFixedWidth(44)
-        self.cn_breakdown_btn.setToolTip("Preview the character breakdown (စာလုံးလိုက် အဓိပ္ပာယ်)")
+        self.cn_breakdown_btn.setToolTip("စာလုံးလိုက် အဓိပ္ပာယ် ကြိုကြည့်ရန်")
         self.cn_breakdown_btn.clicked.connect(self.preview_cn_breakdown)
         cn_holder = QWidget()
         cn_row = QHBoxLayout(cn_holder)
@@ -2193,12 +2292,12 @@ class VocabApp(QMainWindow):
         actions.setSpacing(7)
         inner.addLayout(actions, 0)
 
-        self.save_button = QPushButton("Save Word", objectName="accentButton")
+        self.save_button = QPushButton("သိမ်းဆည်းမည်", objectName="accentButton")
         self.save_button.clicked.connect(self.submit_word)
-        self.cancel_button = QPushButton("Cancel Edit", objectName="softButton")
+        self.cancel_button = QPushButton("ပြင်ဆင်မှု ပယ်ဖျက်မည်", objectName="softButton")
         self.cancel_button.setEnabled(False)
         self.cancel_button.clicked.connect(self.cancel_edit)
-        self.hint_label = QLabel("Enter = save\nDouble-click a row to edit", objectName="hintLabel")
+        self.hint_label = QLabel("Enter = သိမ်း\nစာကြောင်းနှစ်ချက်နှိပ်လျှင် ပြင်ဆင်နိုင်", objectName="hintLabel")
         actions.addWidget(self.save_button)
         actions.addWidget(self.cancel_button)
         actions.addWidget(self.hint_label)
@@ -2227,17 +2326,17 @@ class VocabApp(QMainWindow):
 
         toolbar = QHBoxLayout()
         toolbar.setSpacing(8)
-        toolbar.addWidget(QLabel("Your vocabulary", objectName="cardTitle"))
+        toolbar.addWidget(QLabel("သင်၏ စကားလုံးများ", objectName="cardTitle"))
         toolbar.addStretch(1)
-        filter_label = QLabel("Filter", objectName="mutedLabel")
+        filter_label = QLabel("စစ်ထုတ်", objectName="mutedLabel")
         toolbar.addWidget(filter_label)
         self.filter_box = QComboBox()
-        self.filter_box.addItem("All categories", None)
+        self.filter_box.addItem("အမျိုးအစား အားလုံး", None)
         for cat in CATEGORIES:
             self.filter_box.addItem(cat, cat)
         self.filter_box.currentIndexChanged.connect(self.load_words)
         toolbar.addWidget(self.filter_box)
-        search_label = QLabel("Search", objectName="mutedLabel")
+        search_label = QLabel("ရှာဖွေ", objectName="mutedLabel")
         toolbar.addWidget(search_label)
         self.ent_search = QLineEdit()
         self.ent_search.setPlaceholderText(SEARCH_PLACEHOLDER)
@@ -2249,20 +2348,20 @@ class VocabApp(QMainWindow):
         self._search_timer.timeout.connect(self.load_words)
         self.ent_search.textChanged.connect(self._on_search_text)
         toolbar.addWidget(self.ent_search)
-        clear_btn = QPushButton("Clear", objectName="softButton")
+        clear_btn = QPushButton("ရှင်းမည်", objectName="softButton")
         clear_btn.clicked.connect(self.reset_search)
         toolbar.addWidget(clear_btn)
-        refresh_btn = QPushButton("Refresh", objectName="softButton")
+        refresh_btn = QPushButton("အသစ်ယူမည်", objectName="softButton")
         refresh_btn.clicked.connect(self.load_words)
         toolbar.addWidget(refresh_btn)
-        export_btn = QPushButton("Export…", objectName="softButton")
+        export_btn = QPushButton("ထုတ်ယူမည်…", objectName="softButton")
         export_btn.clicked.connect(self.export_words)
         toolbar.addWidget(export_btn)
         layout.addLayout(toolbar)
 
         self.tree = QTreeWidget()
         self.tree.setColumnCount(len(self.tree_columns))
-        self.tree.setHeaderLabels([c.capitalize() for c in self.tree_columns])
+        self.tree.setHeaderLabels([COLUMN_LABELS.get(c, c.capitalize()) for c in self.tree_columns])
         self.tree.setRootIsDecorated(False)
         self.tree.setAlternatingRowColors(True)
         self.tree.setSelectionMode(QTreeWidget.SelectionMode.ExtendedSelection)
@@ -2288,17 +2387,17 @@ class VocabApp(QMainWindow):
 
         actions = QHBoxLayout()
         actions.setSpacing(8)
-        edit_btn = QPushButton("Edit Selected (Enter)", objectName="softButton")
+        edit_btn = QPushButton("ရွေးထားသည်ကို ပြင်ဆင် (Enter)", objectName="softButton")
         edit_btn.clicked.connect(self.edit_word)
-        self.play_sound_btn = QPushButton("🔊 Play Sound", objectName="softButton")
-        self.play_sound_btn.setToolTip("Play pronunciation of the selected word (Ctrl+P)")
+        self.play_sound_btn = QPushButton("🔊 အသံနားထောင်", objectName="softButton")
+        self.play_sound_btn.setToolTip("ရွေးထားသော စကားလုံး၏ အသံ နားထောင်ရန် (Ctrl+P)")
         self.play_sound_btn.setEnabled(False)
         self.play_sound_btn.clicked.connect(self.play_selected_sound)
-        delete_btn = QPushButton("Delete Selected", objectName="dangerButton")
+        delete_btn = QPushButton("ရွေးထားသည်ကို ဖျက်မည်", objectName="dangerButton")
         delete_btn.clicked.connect(self.delete_word)
-        add_cn_btn = QPushButton("Add Chinese to Selected", objectName="softButton")
+        add_cn_btn = QPushButton("ရွေးထားသည်သို့ တရုတ်စာ ထည့်မည်", objectName="softButton")
         add_cn_btn.clicked.connect(self.add_chinese)
-        quiz_btn = QPushButton("Open Quiz", objectName="accentButton")
+        quiz_btn = QPushButton("ပုစ္ဆာ ဖွင့်မည်", objectName="accentButton")
         quiz_btn.clicked.connect(self.open_quiz)
         actions.addWidget(edit_btn)
         actions.addWidget(self.play_sound_btn)
@@ -2362,15 +2461,15 @@ class VocabApp(QMainWindow):
     def selected_word(self):
         items = self.tree.selectedItems()
         if not items:
-            QMessageBox.information(self, "Info", "Please select a word in the table first.")
+            QMessageBox.information(self, "မှတ်ချက်", "ပထမ ဇယားထဲတွင် စကားလုံး ရွေးချယ်ပါ။")
             return None
         word_id = self._item_word_id(items[0])
         if word_id is None:
-            if items[0].text(3) == "Dictionary":
+            if items[0].text(3) == "အဘိဓာန်":
                 QMessageBox.information(
-                    self, "Dictionary result",
-                    "This row comes from the local dictionary and is not a saved "
-                    "word — add it to your library first.")
+                    self, "အဘိဓာန် ရလဒ်",
+                    "ဤစာကြောင်းသည် အဘိဓာန်မှ ရလဒ်ဖြစ်ပြီး သိမ်းဆည်းထားသော "
+                    "စကားလုံး မဟုတ်ပါ — ပထမ သင်၏စုစည်းမှုထဲ ထည့်ပါ။")
             return None
         texts = [items[0].text(i) for i in range(5)]
         return word_id, texts
@@ -2421,7 +2520,12 @@ class VocabApp(QMainWindow):
             self._lookup_timer.stop()
 
     def _mm_typed(self):
-        self._set_hint(self.mm_hint, "", "")
+        # Zawgyi renders as boxes with the bundled Unicode fonts — warn
+        # while the text can still be fixed.
+        if looks_like_zawgyi(self.ent_mm.text()):
+            self._set_hint(self.mm_hint, "Zawgyi ဖြစ်နေနိုင် — Unicode စာလုံးသာ သုံးပါ", "danger_text")
+        else:
+            self._set_hint(self.mm_hint, "", "")
 
     def _cn_typed(self):
         self._set_hint(self.cn_hint, "", "")
@@ -2443,11 +2547,11 @@ class VocabApp(QMainWindow):
         self._lookup_inflight.add(eng)
         if needs_mm:
             local = os.path.isfile(ORNAGAI_DB)
-            self._set_hint(self.mm_hint, "Searching dictionary…" if local
-                           else "Searching online…", "muted")
+            self._set_hint(self.mm_hint, "အဘိဓာန် ရှာနေ…" if local
+                           else "အွန်လိုင်း ရှာနေ…", "muted")
         if needs_cn:
-            self._set_hint(self.cn_hint, "Searching online…", "muted")
-        self.status_label.setText(f"Looking up “{eng}”…")
+            self._set_hint(self.cn_hint, "အွန်လိုင်း ရှာနေ…", "muted")
+        self.status_label.setText(f"“{eng}” ကို ရှာဖွေနေသည်…")
         threading.Thread(target=self._lookup_worker, args=(eng, needs_mm, needs_cn),
                          daemon=True).start()
 
@@ -2474,20 +2578,20 @@ class VocabApp(QMainWindow):
             self.ent_mm.setText(normalize_myanmar_text(mm))
             self._set_hint(self.mm_hint,
                            "Found offline ✓" if mm_source == "offline"
-                           else "Found online ✓", "accent_text")
+                           else "အွန်လိုင်းမှ တွေ့ရှိ ✓", "accent_text")
             filled.append("Myanmar")
         elif self.mm_hint.text().startswith("Searching "):
-            self._set_hint(self.mm_hint, "Not found — add manually", "danger_text")
+            self._set_hint(self.mm_hint, "မတွေ့ — ကိုယ်တိုင် ဖြည့်ပါ", "danger_text")
         if cn and not self.ent_cn.text().strip():
             self.ent_cn.setText(normalize_chinese_entry(cn))
-            self._set_hint(self.cn_hint, "Found online ✓", "accent_text")
+            self._set_hint(self.cn_hint, "အွန်လိုင်းမှ တွေ့ရှိ ✓", "accent_text")
             filled.append("Chinese")
         elif self.cn_hint.text().startswith("Searching "):
-            self._set_hint(self.cn_hint, "Not found — add manually", "danger_text")
+            self._set_hint(self.cn_hint, "မတွေ့ — ကိုယ်တိုင် ဖြည့်ပါ", "danger_text")
         if filled:
-            self.status_label.setText(f"Auto-filled {' & '.join(filled)} for “{eng}”")
+            self.status_label.setText(f"“{eng}” — {' & '.join(filled)} ဖြည့်ပြီး")
         else:
-            self.status_label.setText(f"No result found for “{eng}” — add it manually")
+            self.status_label.setText(f"“{eng}” အတွက် ရလဒ်မတွေ့ — ကိုယ်တိုင် ဖြည့်သွင်းပါ")
 
     # ------------------------------------------------------------------ #
     # Pronunciation sounds: downloads store MP3 bytes in the words.sound
@@ -2503,7 +2607,7 @@ class VocabApp(QMainWindow):
             if key in self._sound_downloading:
                 return
             self._sound_downloading.add(key)
-        self.status_label.setText(f"Downloading sound for “{eng}”…")
+        self.status_label.setText(f"“{eng}” အသံကို ဒေါင်းလုဒ်…")
         threading.Thread(target=self._sound_download_worker, args=(word_id, eng),
                          daemon=True).start()
 
@@ -2621,9 +2725,9 @@ class VocabApp(QMainWindow):
             # The progress line is already covering the status bar.
             return
         if ok:
-            self.status_label.setText(f"Sound saved for “{eng}”")
+            self.status_label.setText(f"“{eng}” အသံ သိမ်းဆည်းပြီး")
         else:
-            self.status_label.setText(f"No online sound for “{eng}” — will retry next start")
+            self.status_label.setText(f"“{eng}” အသံ အွန်လိုင်းတွင် မရ — နောက်အကြိမ် ပြန်စမ်းမည်")
         self._update_sound_buttons()
 
     def _on_sound_progress(self, done, total, failed):
@@ -2632,15 +2736,15 @@ class VocabApp(QMainWindow):
             # A recently played sound keeps its status line for a moment.
             if time.time() - getattr(self, "_sound_last_play", 0) < 5:
                 return
-            detail = f"Downloading sounds… {done}/{total}"
+            detail = f"အသံများ ဒေါင်းလုဒ်နေ… {done}/{total}"
             if failed:
-                detail += f" ({failed} missed)"
+                detail += f" ({failed} လုံး မရ)"
             self.status_label.setText(detail)
             return
         self._backfill_running = False
-        message = f"Sound download finished — {total - failed} of {total} words have audio"
+        message = f"အသံ ဒေါင်းလုဒ် ပြီး — {total} လုံးအနက် {total - failed} လုံး ရရှိ"
         if failed:
-            message += f"; {failed} will retry on next start"
+            message += f"။ {failed} လုံးကို နောက်အကြိမ် ပြန်စမ်းမည်"
         self.status_label.setText(message)
         self._update_sound_buttons()
 
@@ -2656,7 +2760,7 @@ class VocabApp(QMainWindow):
         has_audio = bool(items) and bool(items[0].text(5))
         self.play_sound_btn.setEnabled(MULTIMEDIA_OK and has_audio)
         if not MULTIMEDIA_OK:
-            self.play_sound_btn.setToolTip("Playback unavailable — PySide6.QtMultimedia is missing")
+            self.play_sound_btn.setToolTip("ဖွင့်၍မရ — PySide6.QtMultimedia မရှိပါ")
 
     def _on_item_clicked(self, item, column):
         """Column 5 (Sound) plays the pronunciation; column 2 (Chinese) opens
@@ -2682,7 +2786,7 @@ class VocabApp(QMainWindow):
         """Open the character-by-character view for one library word."""
         data = load_word_breakdown(word_id)
         if not data:
-            self.status_label.setText("This word has no Chinese text to break down")
+            self.status_label.setText("ဤစကားလုံးတွင် ခွဲပြရန် တရုတ်စာ မရှိပါ")
             return
         chinese, myanmar, mode, entries, rows = data
         ChineseBreakdownDialog(self, chinese, myanmar, mode, entries, rows,
@@ -2695,7 +2799,7 @@ class VocabApp(QMainWindow):
         written to the database."""
         cn = normalize_chinese_entry(normalize_myanmar_text(self.ent_cn.text()))
         if not cn or not _HANZI_RE.search(cn):
-            self.status_label.setText("Type a Chinese entry first to preview its breakdown")
+            self.status_label.setText("ကြိုပြသရန် တရုတ်စာလုံး ရိုက်ထည့်ပါ")
             return
         entries = split_chinese_entries(cn)
         conn = sqlite3.connect(DB_FILE)
@@ -2715,24 +2819,24 @@ class VocabApp(QMainWindow):
         """Play the stored MP3 for the selected list row (Ctrl+P)."""
         items = self.tree.selectedItems()
         if not items:
-            self.status_label.setText("Select a word first to play its sound")
+            self.status_label.setText("အသံနားထောင်ရန် ပထမ စကားလုံး ရွေးပါ")
             return
         word_id = self._item_word_id(items[0])
         eng = items[0].text(1)
         data = get_sound(word_id) if word_id else None
         if data:
             self._play_sound_bytes(eng, data)
-            self.status_label.setText(f"Playing sound for “{eng}”")
+            self.status_label.setText(f"“{eng}” အသံ ဖွင့်နေသည်")
             return
         if not MULTIMEDIA_OK:
-            self.status_label.setText("Playback unavailable — PySide6.QtMultimedia is missing")
+            self.status_label.setText("ဖွင့်၍မရ — PySide6.QtMultimedia မရှိပါ")
             return
         key = _sound_key(eng)
         with self._sound_lock:
             if key in self._sound_downloading:
                 return
             self._sound_downloading.add(key)
-        self.status_label.setText(f"Sound not stored yet for “{eng}” — fetching online…")
+        self.status_label.setText(f"“{eng}” အသံ မသိမ်းရသေး — အွန်လိုင်းမှ ယူနေ…")
         threading.Thread(target=self._play_online_worker, args=(word_id, eng),
                          daemon=True).start()
 
@@ -2740,7 +2844,7 @@ class VocabApp(QMainWindow):
         """Play the pronunciation of the word being typed in the editor."""
         eng = normalize_myanmar_text(self.ent_eng.text()).strip()
         if not eng:
-            self.status_label.setText("Type an English word first to hear its sound")
+            self.status_label.setText("အသံအတွက် ပထမ အင်္ဂလိပ်စာလုံး ရိုက်ပါ")
             return
         conn = sqlite3.connect(DB_FILE)
         try:
@@ -2753,17 +2857,17 @@ class VocabApp(QMainWindow):
             conn.close()
         if row and row[0]:
             self._play_sound_bytes(eng, row[0])
-            self.status_label.setText(f"Playing sound for “{eng}”")
+            self.status_label.setText(f"“{eng}” အသံ ဖွင့်နေသည်")
             return
         if not MULTIMEDIA_OK:
-            self.status_label.setText("Playback unavailable — PySide6.QtMultimedia is missing")
+            self.status_label.setText("ဖွင့်၍မရ — PySide6.QtMultimedia မရှိပါ")
             return
         key = _sound_key(eng)
         with self._sound_lock:
             if key in self._sound_downloading:
                 return
             self._sound_downloading.add(key)
-        self.status_label.setText(f"Fetching sound for “{eng}” online…")
+        self.status_label.setText(f"“{eng}” အသံကို အွန်လိုင်းမှ ယူနေ…")
         threading.Thread(target=self._play_online_worker, args=(None, eng), daemon=True).start()
 
     def _play_online_worker(self, word_id, eng):
@@ -2785,13 +2889,13 @@ class VocabApp(QMainWindow):
                 self._set_item_sound_icon(word_id, True)
                 self._update_sound_buttons()
             self._play_sound_bytes(eng, data)
-            self.status_label.setText(f"Playing sound for “{eng}”")
+            self.status_label.setText(f"“{eng}” အသံ ဖွင့်နေသည်")
         else:
-            self.status_label.setText(f"No online sound found for “{eng}”")
+            self.status_label.setText(f"“{eng}” အသံ အွန်လိုင်းတွင် မတွေ့")
 
     def _play_sound_bytes(self, term, data):
         if not MULTIMEDIA_OK:
-            self.status_label.setText("Playback unavailable — PySide6.QtMultimedia is missing")
+            self.status_label.setText("ဖွင့်၍မရ — PySide6.QtMultimedia မရှိပါ")
             return
         try:
             self._sound_last_play = time.time()
@@ -2805,7 +2909,7 @@ class VocabApp(QMainWindow):
             self._media_player.setSource(QUrl.fromLocalFile(path))
             self._media_player.play()
         except Exception as exc:
-            self.status_label.setText(f"Could not play sound: {exc}")
+            self.status_label.setText(f"အသံ မဖွင့်နိုင် — {exc}")
 
     def submit_word(self):
         if self.editing_id is None:
@@ -2823,11 +2927,19 @@ class VocabApp(QMainWindow):
             self.ent_cn.blockSignals(True)
             self.ent_cn.setText(cn)
             self.ent_cn.blockSignals(False)
-            self._set_hint(self.cn_hint, "Auto-converted to Traditional + pinyin ✓", "accent_text")
+            self._set_hint(self.cn_hint, "Traditional + pinyin အဖြစ် အလိုအလျောက် ပြောင်းပြီး ✓", "accent_text")
         cat = self.normalize_category(self.combo_cat.currentText())
         if not eng or not mm:
-            QMessageBox.warning(self, "Warning", "English and Myanmar text are required!")
+            QMessageBox.warning(self, "သတိပေးချက်", "အင်္ဂလိပ်နှင့် မြန်မာစာလုံး လိုအပ်ပါသည်!")
             (self.ent_eng if not eng else self.ent_mm).setFocus()
+            return None
+        if looks_like_zawgyi(mm):
+            QMessageBox.warning(
+                self, "Zawgyi မထောက်ပံ့ပါ",
+                "မြန်မာစာသည် Zawgyi ပုံစံဖြင့် ရေးထားနေနိုင်သည် — Unicode "
+                "စာလုံးများသာ သိမ်းဆည်းနိုင်ပါသည်။ Zawgyi→Unicode ပြောင်းပြီးမှ "
+                "ပြန်ကြိုးစားပါ။")
+            self.ent_mm.setFocus()
             return None
         return eng, cn, mm, cat
 
@@ -2848,7 +2960,7 @@ class VocabApp(QMainWindow):
             finally:
                 conn.close()
         except sqlite3.Error as exc:
-            QMessageBox.critical(self, "Save failed", f"Could not save the word:\n{exc}")
+            QMessageBox.critical(self, "သိမ်းမရပါ", f"စကားလုံး မသိမ်းနိုင်ပါ —\n{exc}")
             return
         self.clear_form()
         self._clear_filter()
@@ -2856,7 +2968,7 @@ class VocabApp(QMainWindow):
         self.load_words()
         self._reveal_word(word_id)
         self._queue_sound_download(word_id, eng)
-        self.status_label.setText(f"Saved “{eng}” as {cat}")
+        self.status_label.setText(f"“{eng}” ကို {cat} အဖြစ် သိမ်းပြီး")
         self.ent_eng.setFocus()
 
     def add_chinese(self):
@@ -2866,7 +2978,7 @@ class VocabApp(QMainWindow):
         word_id, _values = found
         cn = normalize_chinese_entry(normalize_myanmar_text(self.ent_cn.text()))
         if not cn:
-            QMessageBox.warning(self, "Warning", "Type the Chinese definition first.")
+            QMessageBox.warning(self, "သတိပေးချက်", "ပထမ တရုတ်အဓိပ္ပာယ် ရိုက်ထည့်ပါ။")
             return
         conn = sqlite3.connect(DB_FILE)
         conn.execute("UPDATE words SET chinese=? WHERE id=?", (cn, word_id))
@@ -2875,7 +2987,7 @@ class VocabApp(QMainWindow):
         conn.close()
         self.ent_cn.clear()
         self.load_words()
-        self.status_label.setText(f"Added Chinese to word #{word_id}")
+        self.status_label.setText(f"#{word_id} စကားလုံးသို့ တရုတ်စာ ထည့်ပြီး")
 
     def edit_word(self):
         found = self.selected_word()
@@ -2888,10 +3000,10 @@ class VocabApp(QMainWindow):
         self.combo_cat.setCurrentText(self.normalize_category(values[3]))
         self.editing_id = word_id
         self._editing_english = values[1]
-        self.save_button.setText("Update")
+        self.save_button.setText("ပြင်ဆင်သိမ်းမည်")
         self.cancel_button.setEnabled(True)
         self.ent_eng.setFocus()
-        self.status_label.setText(f"Editing word #{word_id} — press Update to save")
+        self.status_label.setText(f"#{word_id} ကို ပြင်ဆင်နေ — ပြင်ဆင်သိမ်းမည် နှိပ်ပါ")
 
     def update_word(self):
         values = self._read_form()
@@ -2911,7 +3023,7 @@ class VocabApp(QMainWindow):
             finally:
                 conn.close()
         except sqlite3.Error as exc:
-            QMessageBox.critical(self, "Save failed", f"Could not update the word:\n{exc}")
+            QMessageBox.critical(self, "သိမ်းမရပါ", f"စကားလုံး မပြင်နိုင်ပါ —\n{exc}")
             return
         previous_english = getattr(self, "_editing_english", None)
         self.cancel_edit()
@@ -2922,13 +3034,13 @@ class VocabApp(QMainWindow):
         # Re-download when the English word changed or no audio exists yet.
         if eng != previous_english or get_sound(word_id) is None:
             self._queue_sound_download(word_id, eng)
-        self.status_label.setText(f"Updated word #{word_id}")
+        self.status_label.setText(f"#{word_id} စကားလုံး ပြင်ပြီး")
         self.ent_eng.setFocus()
 
     def cancel_edit(self):
         self.editing_id = None
         self._editing_english = None
-        self.save_button.setText("Save Word")
+        self.save_button.setText("သိမ်းဆည်းမည်")
         self.cancel_button.setEnabled(False)
         self.combo_cat.setCurrentText(CATEGORIES[0])
         self.clear_form()
@@ -2968,14 +3080,14 @@ class VocabApp(QMainWindow):
         for item in items:
             word_id = self._item_word_id(item)
             if word_id is None:
-                if item.text(3) == "Dictionary":
+                if item.text(3) == "အဘိဓာန်":
                     QMessageBox.information(
-                        self, "Dictionary result",
-                        "Dictionary results are not saved words — nothing to delete.")
+                        self, "အဘိဓာန် ရလဒ်",
+                        "အဘိဓာန် ရလဒ်များသည် သိမ်းဆည်းထားသော စကားလုံးများ မဟုတ် — ဖျက်စရာ မရှိပါ။")
                 return
             ids.append(word_id)
         answer = QMessageBox.question(
-            self, "Confirm", f"Delete {len(ids)} selected word(s)?",
+            self, "အတည်ပြုချက်", f"ရွေးထားသော စကားလုံး {len(ids)} လုံး ဖျက်မလား?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if answer != QMessageBox.StandardButton.Yes:
@@ -2993,19 +3105,12 @@ class VocabApp(QMainWindow):
             conn.close()
         self._refresh_filter_options()
         self.load_words()
-        self.status_label.setText(f"Deleted {len(ids)} word(s)")
+        self.status_label.setText(f"စကားလုံး {len(ids)} လုံး ဖျက်ပြီး")
 
     def _current_rows(self):
         """Run the query matching the current filter, search and sort state."""
         term = normalize_myanmar_text(self.ent_search.text())
 
-        def like_pattern(value):
-            # % and _ are LIKE wildcards; a literal % in a word must not
-            # match everything (and a bare % must not match nothing)
-            escaped = value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-            return f"%{escaped}%"
-
-        q = like_pattern(term)
         category = self.current_category_filter()
         order = "DESC" if self.sort_desc else "ASC"
         if not 0 <= self.sort_col < len(self.tree_columns):
@@ -3024,19 +3129,11 @@ class VocabApp(QMainWindow):
             clauses.append("(LOWER(category) = LOWER(?))")
             params.append(category)
         if term:
-            # The library stores Traditional Chinese, so always search for the
-            # Simplified spelling too — users type either script.
-            chinese_variants = [term]
-            converted = _simplified_to_traditional(term)
-            if converted != term:
-                chinese_variants.append(converted)
-            chinese_alts = " OR ".join(["chinese LIKE ? ESCAPE '\\'"] * len(chinese_variants))
-            clauses.append(
-                "(english LIKE ? ESCAPE '\\' OR myanmar LIKE ? ESCAPE '\\' "
-                "OR category LIKE ? ESCAPE '\\' OR %s)" % chinese_alts
-            )
-            params.extend([q, q, q])
-            params.extend(like_pattern(variant) for variant in chinese_variants)
+            # Word fields + per-character Myanmar glosses (search_clauses);
+            # keeps the % / _ literal-escaping contract of like_pattern().
+            clause, search_params = search_clauses(term)
+            clauses.append(clause)
+            params.extend(search_params)
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         conn = sqlite3.connect(DB_FILE)
         rows = conn.execute(
@@ -3072,8 +3169,8 @@ class VocabApp(QMainWindow):
             item.setTextAlignment(5, Qt.AlignmentFlag.AlignCenter)
             item.setToolTip(
                 5,
-                "Click to play pronunciation"
-                if sound else "Click to download & play pronunciation",
+                "နှိပ်၍ အသံနားထောင်"
+                if sound else "နှိပ်၍ ဒေါင်းလုဒ် + နားထောင်",
             )
             self.tree.addTopLevelItem(item)
 
@@ -3090,15 +3187,15 @@ class VocabApp(QMainWindow):
             Qt.SortOrder.DescendingOrder if self.sort_desc else Qt.SortOrder.AscendingOrder,
         )
         total = self._total_count()
-        self.word_count_label.setText(f"{total} words")
+        self.word_count_label.setText(f"စကားလုံး {total} လုံး")
         parts = []
         if category:
-            parts.append(f"category: {category}")
+            parts.append(f"အမျိုးအစား — {category}")
         if term:
-            parts.append(f"filter: \u201c{term}\u201d")
+            parts.append(f"စစ်ထုတ် — \u201c{term}\u201d")
         if searching:
-            parts.insert(0, "Searching the dictionary…")
-        message = f"{len(rows)} shown"
+            parts.insert(0, "အဘိဓာန် ရှာဖွေနေ…")
+        message = f"ပြသနေ — {len(rows)} လုံး"
         if parts:
             message += " • " + " • ".join(parts)
         self.status_label.setText(self._with_download_status(message))
@@ -3133,38 +3230,38 @@ class VocabApp(QMainWindow):
         if (token != self._dict_search_token or term != current_term
                 or category != self.current_category_filter()):
             return
-        dict_scope = ("not in this category" if category
-                      else "not in your library")
+        dict_scope = ("ဤအမျိုးအစားတွင် မရှိ" if category
+                      else "သင်၏ စုစည်းမှုတွင် မရှိ")
         if dict_rows:
             self._add_dictionary_rows(dict_rows, dict_scope)
-            parts = [f"{len(dict_rows)} dictionary result(s) — {dict_scope}"]
+            parts = [f"အဘိဓာန် ရလဒ် {len(dict_rows)} ခု — {dict_scope}"]
         else:
             self._add_empty_message(term, category)
-            parts = ["0 shown"]
+            parts = ["ရလဒ် မရှိပါ။"]
         if category:
-            parts.append(f"category: {category}")
+            parts.append(f"အမျိုးအစား — {category}")
         if term:
-            parts.append(f"filter: \u201c{term}\u201d")
+            parts.append(f"စစ်ထုတ် — \u201c{term}\u201d")
         self.status_label.setText(self._with_download_status(" • ".join(parts)))
 
     def _add_dictionary_rows(self, dict_rows, dict_scope):
         for headword, definition in dict_rows:
-            item = QTreeWidgetItem(("—", headword, "", "Dictionary", definition, ""))
+            item = QTreeWidgetItem(("—", headword, "", "အဘိဓာန်", definition, ""))
             item.setTextAlignment(0, Qt.AlignmentFlag.AlignCenter)
             headword_font = item.font(1)
             headword_font.setItalic(True)
             item.setFont(1, headword_font)
             item.setToolTip(
-                3, "Result from the local Ornagai dictionary — %s" % dict_scope)
+                3, "Ornagai အဘိဓာန်မှ ရလဒ် — %s" % dict_scope)
             self.tree.addTopLevelItem(item)
 
     def _add_empty_message(self, term, category):
         if term:
-            message = "No words match \u201c%s\u201d — try another search" % term
+            message = "“%s” နှင့် ကိုက်ညီသော စကားလုံး မရှိ — အခြားရှာကြည့်ပါ" % term
         elif category:
-            message = "No %s words yet — add one above" % category
+            message = "%s အမျိုးအစား စကားလုံး မရှိသေး — အထက်တွင် ထည့်ပါ" % category
         else:
-            message = "Your library is empty — add your first word above"
+            message = "သင်၏ စုစည်းမှု ဗလာဖြစ်နေသည် — ပထမ စကားလုံးကို အထက်တွင် ထည့်ပါ"
         item = QTreeWidgetItem(("", message, "", "", "", ""))
         item.setForeground(1, self.palette().color(self.palette().ColorRole.Mid))
         self.tree.addTopLevelItem(item)
@@ -3174,9 +3271,9 @@ class VocabApp(QMainWindow):
         if not self._backfill_running:
             return text
         done, total, failed = getattr(self, "_sound_progress_state", (0, 0, 0))
-        detail = f" • downloading sounds… {done}/{total}"
+        detail = f" • အသံများ ဒေါင်းလုဒ်… {done}/{total}"
         if failed:
-            detail += f" ({failed} missed)"
+            detail += f" ({failed} လုံး မရ)"
         return text + detail
 
     def _total_count(self):
@@ -3189,11 +3286,11 @@ class VocabApp(QMainWindow):
         rows = self._current_rows()
         if not rows:
             QMessageBox.information(
-                self, "Export", "There are no words to export with the current filter."
+                self, "ထုတ်ယူခြင်း", "လက်ရှိစစ်ထုတ်မှုတွင် ထုတ်ယူရန် စကားလုံး မရှိပါ။"
             )
             return
         path, selected_filter = QFileDialog.getSaveFileName(
-            self, "Export Vocabulary", "vocabulary.csv", EXPORT_FILTER
+            self, "စကားလုံးများ ထုတ်ယူမည်", "vocabulary.csv", EXPORT_FILTER
         )
         if not path:
             return
@@ -3205,24 +3302,24 @@ class VocabApp(QMainWindow):
                     break
             path += extension
         if extension not in EXPORT_FORMATS:
-            QMessageBox.warning(self, "Export failed", "Unsupported file type: %s" % extension)
+            QMessageBox.warning(self, "ထုတ်ယူမှု မအောင်မြင်", "မထောက်ပံ့သော ဖိုင်အမျိုးအစား — %s" % extension)
             return
         exporter, _filter_label = EXPORT_FORMATS[extension]
         try:
             exporter(path, rows)
         except Exception as exc:
-            QMessageBox.critical(self, "Export failed", "Could not write %s:\n%s" % (path, exc))
+            QMessageBox.critical(self, "ထုတ်ယူမှု မအောင်မြင်", "%s ကို ရေး၍မရပါ —\n%s" % (path, exc))
             return
         word_count = len(rows)
         format_name = extension.lstrip(".").upper()
-        self.status_label.setText(f"Exported {word_count} word(s) to {format_name} — {path}")
+        self.status_label.setText(f"စကားလုံး {word_count} လုံးကို {format_name} အဖြစ် ထုတ်ယူပြီး — {path}")
 
     def open_quiz(self):
         category = self.current_category_filter()
         quiz = QDialog(self)
         quiz.setWindowTitle(
-            "VocApp | Quick Quiz — %s" % category if category
-            else "VocApp | Quick Quiz")
+            "VocApp | အမြန်ပုစ္ဆာ — %s" % category if category
+            else "VocApp | အမြန်ပုစ္ဆာ")
         quiz.resize(1040, 680)
         quiz.setMinimumSize(860, 520)
 
@@ -3234,12 +3331,12 @@ class VocabApp(QMainWindow):
         header_layout = QVBoxLayout(header)
         header_layout.setContentsMargins(24, 16, 24, 16)
         header_layout.setSpacing(3)
-        title = QLabel("Quick Quiz", objectName="titleLabel")
+        title = QLabel("အမြန်ပုစ္ဆာ", objectName="titleLabel")
         title.setStyleSheet("font-size: 16pt;")
         header_layout.addWidget(title)
         subtitle = QLabel(
-            "A random set of 10 words from your library" if not category
-            else "A random set of 10 words from %s" % category,
+            "သင်၏ စုစည်းမှုမှ ကျပန်း စကားလုံး ၁၀ လုံး" if not category
+            else "%s အမျိုးအစားမှ ကျပန်း စကားလုံး ၁၀ လုံး" % category,
             objectName="subtitleLabel")
         subtitle.setTextFormat(Qt.TextFormat.PlainText)
         header_layout.addWidget(subtitle)
@@ -3252,7 +3349,7 @@ class VocabApp(QMainWindow):
 
         quiz_tree = QTreeWidget()
         quiz_tree.setObjectName("quizTree")
-        cols = ("#", "English", "Category", "Myanmar", "Chinese")
+        cols = ("#", "အင်္ဂလိပ်", "အမျိုးအစား", "မြန်မာ", "တရုတ်")
         quiz_tree.setColumnCount(len(cols))
         quiz_tree.setHeaderLabels(cols)
         quiz_tree.setRootIsDecorated(False)
@@ -3279,7 +3376,7 @@ class VocabApp(QMainWindow):
         quiz_status.setAlignment(Qt.AlignmentFlag.AlignCenter)
         body_layout.addWidget(quiz_status)
 
-        refresh_btn = QPushButton("Refresh Items  (F5)", objectName="accentButton")
+        refresh_btn = QPushButton("ပုစ္ဆာအသစ် ယူမည် (F5)", objectName="accentButton")
         refresh_btn.setMinimumWidth(220)
         refresh_shortcut = QShortcut(QKeySequence("F5"), quiz)
         refresh_shortcut.activated.connect(lambda: refresh_btn.click())
@@ -3304,7 +3401,7 @@ class VocabApp(QMainWindow):
             ).fetchone()[0]
             conn.close()
             if not rows:
-                rows = [("Add words first…", "—", "", "")] if not category else []
+                rows = [("စကားလုံး ထည့်ပါ…", "—", "", "")] if not category else []
             for number, row in enumerate(rows, start=1):
                 row = list(row)
                 if not row[1]:
@@ -3320,12 +3417,12 @@ class VocabApp(QMainWindow):
             if total:
                 scope = "%s " % category if category else ""
                 quiz_status.setText(
-                    f"Showing {len(rows)} random {scope}words of {total} — "
-                    "press F5 or Refresh for a new set")
+                    f"{total} လုံးအနက် {scope}ကျပန်း {len(rows)} လုံး ပြသနေ — "
+                    "အသစ်အတွက် F5 နှိပ်ပါ")
             elif category:
-                quiz_status.setText(f"No {category} words yet — add some first")
+                quiz_status.setText(f"{category} တွင် စကားလုံး မရှိသေး — ထည့်သွင်းပါ")
             else:
-                quiz_status.setText("Your library is empty — add words first")
+                quiz_status.setText("သင်၏ စုစည်းမှု ဗလာဖြစ်နေသည် — စကားလုံး ထည့်သွင်းပါ")
 
         refresh_btn.clicked.connect(refresh_quiz)
         body_layout.addWidget(refresh_btn, 0, Qt.AlignmentFlag.AlignHCenter)

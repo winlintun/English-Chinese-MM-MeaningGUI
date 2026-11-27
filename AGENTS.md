@@ -2,41 +2,6 @@
 
 English–Chinese–Myanmar vocabulary manager. Single-file PySide6 desktop app (`vocapp.py`).
 
-## Team Workflow
-
-You are the main implementer in a 3-agent team. Two CLI agents are available
-in this environment: `agy` (Antigravity CLI, planner) and `qodercli` (reviewer).
-Both are installed and authenticated.
-
-## Workflow for every task
-
-1. **PLAN (agy):** Before writing ANY code, run:
-   agy -p "Create an implementation plan for this task: <task>.
-   Output the plan as a numbered step list with exact files to create/modify.
-   Do not write code, only plan." --mode plan > /tmp/agy-plan.md
-   Read /tmp/agy-plan.md and follow it strictly.
-
-2. **IMPLEMENT (you):** Write the code according to the plan.
-
-3. **REVIEW (qodercli):** After implementing, run:
-   qodercli -p "Review the current uncommitted git diff for bugs,
-   security vulnerabilities, and performance issues.
-   List each issue with file, line, severity, and fix suggestion.
-   If no issues, output exactly: LGTM" > /tmp/qoder-review.md
-   (Use qodercli's headless/script mode flags — check `qodercli --help`.)
-
-4. **FIX LOOP:** If the review is not "LGTM":
-   a. Run agy again for a fix plan:
-      agy -p "Here are issues found in code review: $(cat /tmp/qoder-review.md).
-      Create a minimal fix plan (numbered steps, exact files)." --mode plan > /tmp/agy-fix.md
-   b. Implement the fixes.
-   c. Re-run the qodercli review.
-   d. Maximum 3 fix iterations. If still failing after 3, report to the user
-      with the remaining issues.
-
-5. Only report the task complete when qodercli outputs LGTM, or after
-   exhausting the fix loop with a clear summary.
-
 ## Run & verify
 
 ```bash
@@ -44,8 +9,9 @@ source .env/bin/activate        # venv is a folder named .env (NOT .venv)
 python vocapp.py                # desktop app
 ```
 
-- No test suite. Verify with `python3 -m py_compile vocapp.py` + a headless smoke:
-  `QT_QPA_PLATFORM=offscreen python3 -c "import vocapp; from PySide6.QtWidgets import QApplication; app=QApplication([]); vocapp.init_db(); vocapp.VocabApp()"`.
+- Run the automated test suite (`test_vocapp.py`, stdlib `unittest`):
+  `QT_QPA_PLATFORM=offscreen .env/bin/python -m unittest discover -v`
+- Also verify syntax and lint: `python3 -m py_compile vocapp.py` and `pyflakes vocapp.py test_vocapp.py` (keep clean; see `report.md`).
 - Linux desktop entry: `./install-desktop.sh` installs a menu entry + icon that
   launches `vocapp.py` through the repo's `.env` virtualenv, so source changes
   need no rebuild (only re-install the entry if the repo moves). Remove it with
