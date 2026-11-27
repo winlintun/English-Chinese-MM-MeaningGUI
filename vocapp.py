@@ -1,28 +1,14 @@
-import csv
 import datetime
-import hashlib
-import html
-import http.cookiejar
-import json
 import os
-import pathlib
-import queue
 import re
 import sqlite3
 import sys
 import tempfile
 import threading
 import time
-import unicodedata
-import urllib.error
-import urllib.parse
-import urllib.request
 
-from PySide6.QtCore import QMarginsF, QSettings, QSizeF, Qt, QEvent, QObject, QTimer, QUrl, Signal
-from PySide6.QtGui import (
-    QColor, QFont, QFontDatabase, QIcon, QKeySequence, QPageLayout, QPageSize, QPalette,
-    QPdfWriter, QShortcut, QTextDocument,
-)
+from PySide6.QtCore import Qt, QEvent, QObject, QTimer, QUrl, Signal
+from PySide6.QtGui import QFont, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton, QScrollArea,
@@ -37,1705 +23,144 @@ except ImportError:  # playback disabled — buttons show a hint instead
     QAudioOutput = QMediaPlayer = None
     MULTIMEDIA_OK = False
 
-# In a PyInstaller onefile build, bundled data (fonts) lives in the temp
-# _MEIPASS folder, but the database must stay next to the executable so it
-# survives restarts.
-BUNDLE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
-# Frozen builds keep the DB beside the executable, not in the _MEIPASS temp dir.
-_APP_HOME = os.path.dirname(os.path.abspath(sys.executable)) if getattr(sys, "frozen", False) else BUNDLE_DIR
-DATA_DIR = os.environ.get("VOCAPP_DATA_DIR") or _APP_HOME
-# Fonts ship in the bundle next to the executable; VOCAPP_DATA_DIR may point
-# at a separate data dir, so check both.
-_font_dirs = [os.path.join(BUNDLE_DIR, "fonts"), os.path.join(DATA_DIR, "fonts")]
-FONT_DIR = next((p for p in _font_dirs if os.path.isdir(p)), _font_dirs[0])
-DB_FILE = os.path.join(DATA_DIR, "vocabulary.db")
-SEARCH_PLACEHOLDER = "စာလုံးရှာဖွေရန်…"
-CATEGORIES = ("TOEIC", "TextBook")
-# Tree column headers in Myanmar (data values stay English).
-COLUMN_LABELS = {"id": "ID", "english": "အင်္ဂလိပ်", "chinese": "တရုတ်",
-                 "category": "အမျိုးအစား", "myanmar": "မြန်မာ", "sound": "အသံ"}
-
-MYORDBOK_URL = "https://myordbok.com/definition?q="
-# Pronunciation audio: the endpoint rejects requests without this Referer
-# (HTTP 403 "Access denied"), so every fetch must send it.
-SOUND_API_URL = "https://myordbok.com/api/pronunciation"
-SOUND_REFERER = "https://myordbok.com/definition"
-# Background downloads run in a small pool; the pacer below spaces their
-# request starts so the site is not hammered by the parallel workers.
-try:
-    DOWNLOAD_WORKERS = max(1, min(8, int(os.environ.get("VOCAPP_SOUND_WORKERS", "4"))))
-except ValueError:
-    DOWNLOAD_WORKERS = 4
-try:
-    DOWNLOAD_INTERVAL = max(0.0, float(os.environ.get("VOCAPP_SOUND_INTERVAL", "0.5")))
-except ValueError:
-    DOWNLOAD_INTERVAL = 0.5
-try:
-    LOOKUP_WORKERS = max(1, min(8, int(os.environ.get("VOCAPP_LOOKUP_WORKERS", "2"))))
-except ValueError:
-    LOOKUP_WORKERS = 2
-ORNAGAI_URL = "https://www.ornagai.com/index.php/api/word/?q="
-# Offline English→Myanmar dictionary (optional Ornagai export). When present
-# it answers lookups instantly and without network; the online services stay
-# as fallback. Override the location with VOCAPP_ORNAGAI_DB. Like the fonts,
-# it may live next to vocapp.py while VOCAPP_DATA_DIR points elsewhere.
-_or_ornagai_paths = [os.path.join(p, "ornagai.db") for p in (DATA_DIR, BUNDLE_DIR)]
-ORNAGAI_DB = os.environ.get("VOCAPP_ORNAGAI_DB") or next(
-    (p for p in _or_ornagai_paths if os.path.isfile(p)), _or_ornagai_paths[0])
-MDBG_URL = "https://www.mdbg.net/chinese/dictionary?client=opensearch-wdb-v1&wdqb="
-HTTP_HEADERS = {
-    "User-Agent": ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-                   "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"),
-    "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
-    "Accept-Language": "en-US,en;q=0.9",
-}
-
-# Two complete colour sets. Every key must exist in both palettes: the
-# stylesheet template, the runtime QPalette and the inline hint colours all
-# look colours up by key, so a missing key shows up as a literal "%(key)s".
-THEME_LIGHT = {
-    "bg": "#f3f6fa",
-    "header": "#13293d",
-    "header_text": "#ffffff",
-    "header_muted": "#b9c9d8",
-    "accent": "#2a9d8f",
-    "accent_hover": "#0b5f59",
-    "accent_text": "#0b5f59",
-    "on_accent": "#ffffff",
-    "card": "#ffffff",
-    "border": "#d7e0e8",
-    "text": "#22313f",
-    "muted": "#64798e",
-    "stripe": "#f7fafc",
-    "heading_text": "#13293d",
-    "soft": "#e8eef3",
-    "soft_hover": "#d6e1e9",
-    "selected": "#d8eeeb",
-    "selected_text": "#13293d",
-    "danger": "#fbe9e7",
-    "danger_text": "#a33a2b",
-    "danger_hover": "#f4d5d0",
-    "danger_disabled": "#c9b3ae",
-    "scroll": "#e8eef3",
-    "scroll_handle": "#c2d0db",
-    "scroll_handle_hover": "#a9bccb",
-    "tooltip_bg": "#13293d",
-    "tooltip_text": "#ffffff",
-}
-
-# The black theme: near-black chrome, elevated grey cards, and the same teal
-# accent brightened so it stays legible on dark surfaces.
-THEME_BLACK = {
-    "bg": "#0b0b0c",
-    "header": "#000000",
-    "header_text": "#ffffff",
-    "header_muted": "#9aa3ab",
-    "accent": "#2a9d8f",
-    "accent_hover": "#34b8a7",
-    "accent_text": "#6fd8cb",
-    "on_accent": "#04110f",
-    "card": "#151517",
-    "border": "#2a2c30",
-    "text": "#e6e8ea",
-    "muted": "#9aa3ab",
-    "stripe": "#1a1b1e",
-    "heading_text": "#f2f4f6",
-    "soft": "#232529",
-    "soft_hover": "#2e3136",
-    "selected": "#1f3d39",
-    "selected_text": "#eafaf7",
-    "danger": "#3a1c18",
-    "danger_text": "#ff9d8c",
-    "danger_hover": "#4a2320",
-    "danger_disabled": "#7a5a54",
-    "scroll": "#1b1d20",
-    "scroll_handle": "#3a3e44",
-    "scroll_handle_hover": "#4d525a",
-    "tooltip_bg": "#202226",
-    "tooltip_text": "#f0f2f4",
-}
-
-THEMES = {"black": THEME_BLACK, "light": THEME_LIGHT}
-DEFAULT_THEME = "black"
-# ui/theme is persisted here, beside the database, so the choice travels with
-# the app data (and honours VOCAPP_DATA_DIR).
-SETTINGS_FILE = os.path.join(DATA_DIR, "vocapp.ini")
-
-MYANMAR_FONT_PRIORITY = (
-    "Noto Sans Myanmar",
-    "Noto Sans Myanmar UI",
-    "Myanmar Text",
-    "Padauk",
-    "Myanmar3",
-    "Pyidaungsu",
+from vocapp_core.config import (
+    BACKUP_FILE,
+    BACKUP_HASH_FILE,
+    BUNDLE_DIR,
+    CATEGORIES,
+    COLUMN_LABELS,
+    DATA_DIR,
+    DB_FILE,
+    DOWNLOAD_INTERVAL,
+    DOWNLOAD_WORKERS,
+    FONT_DIR,
+    HTTP_HEADERS,
+    LOOKUP_WORKERS,
+    MDBG_URL,
+    MYORDBOK_URL,
+    ORNAGAI_DB,
+    ORNAGAI_URL,
+    SEARCH_PLACEHOLDER,
+    SETTINGS_FILE,
+    SOUND_API_URL,
+    SOUND_REFERER,
+)
+from vocapp_core.db import (
+    _db_data_fingerprint,
+    _entry_rows,
+    _harden_db_permissions,
+    _hanzi_glosses,
+    _migrate_chinese_chars,
+    _migrate_chinese_text,
+    _migrate_hanzi_sources,
+    _migrate_myanmar_text,
+    _migrate_sound_column,
+    _migrate_word_chars_maintenance,
+    backup_database_if_changed,
+    connect_db,
+    db_session,
+    get_sound,
+    init_db,
+    load_word_breakdown,
+    rebuild_word_chars,
+    store_sound,
+)
+from vocapp_core.exporters import (
+    EXPORT_FILTER,
+    EXPORT_FORMATS,
+    EXPORT_HEADERS,
+    export_csv,
+    export_excel,
+    export_markdown,
+    export_pdf,
+)
+from vocapp_core.lookup import (
+    _DOWNLOAD_BUSY,
+    _chinese_match_score,
+    _http_get,
+    _is_mp3,
+    _lookup_myanmar_online,
+    _myordbok_og_meanings,
+    _pace_remote_request,
+    _parallel_run,
+    _sound_http,
+    _sound_key,
+    _sound_session,
+    _sqlite_ro_uri,
+    _strip_tags,
+    _word_variants,
+    fetch_sound,
+    lookup_chinese,
+    lookup_myanmar,
+    lookup_myanmar_detailed,
+    lookup_myanmar_local,
+    myanmar_definition_fragments,
+    search_ornagai,
+)
+from vocapp_core.text_utils import (
+    _HANZI_RE,
+    _S2T_RUN_RE,
+    _ZAWGYI_RE,
+    _contextual_pinyin,
+    _generate_pinyin,
+    _looks_like_pinyin,
+    _normalize_single_chinese,
+    _simplified_to_traditional,
+    _split_pinyin_syllables,
+    like_pattern,
+    looks_like_zawgyi,
+    normalize_chinese_entry,
+    normalize_myanmar_text,
+    search_clauses,
+    split_chinese_entries,
+)
+from vocapp_core.theme import (
+    CJK_FONT_CANDIDATES,
+    DEFAULT_THEME,
+    LATIN_FONT_CANDIDATES,
+    MYANMAR_FONT_PRIORITY,
+    STYLESHEET_TEMPLATE,
+    THEMES,
+    THEME_BLACK,
+    THEME_LIGHT,
+    _find_local_noto_font,
+    _settings_store,
+    apply_theme,
+    build_palette,
+    build_stylesheet,
+    build_ui_font,
+    load_theme_name,
+    resolve_myanmar_font_family,
+    save_theme_name,
 )
 
-
-def _find_local_noto_font():
-    """Return path to a bundled Noto Sans Myanmar Regular .ttf, searching recursively."""
-    if not os.path.isdir(FONT_DIR):
-        return None
-
-    def static_ttfs():
-        for dirpath, _dirnames, filenames in os.walk(FONT_DIR):
-            for filename in sorted(filenames):
-                lower = filename.lower()
-                # variable fonts register under odd weights in some Qt
-                # versions; the static Regular is the safe target
-                if lower.endswith(".ttf") and "variablefont" not in lower:
-                    yield os.path.join(dirpath, filename), lower
-
-    for path, lower in static_ttfs():
-        if "noto" in lower and (("sans" in lower and "regular" in lower) or "normal" in lower):
-            return path
-    for path, lower in static_ttfs():
-        if "regular" in lower or "normal" in lower:
-            return path
-    for path, _lower in static_ttfs():
-        return path
-    return None
-
-
-def resolve_myanmar_font_family():
-    """Pick the best Myanmar-capable font family, registering a bundled font if needed."""
-    installed = set(QFontDatabase.families())
-    for family in MYANMAR_FONT_PRIORITY:
-        if family in installed:
-            return family
-    font_file = _find_local_noto_font()
-    if font_file:
-        font_id = QFontDatabase.addApplicationFont(font_file)
-        if font_id != -1:
-            families = QFontDatabase.applicationFontFamilies(font_id)
-            if families:
-                return families[0]
-    return QFont().defaultFamily()
-
-
-def normalize_myanmar_text(text):
-    if text is None:
-        return ""
-    text = text.strip()
-    text = text.replace("\u200b", "")
-    text = text.replace("\u200c", "")
-    text = text.replace("\u200d", "")
-    return unicodedata.normalize("NFC", text)
-
-
-_HANZI_RE = re.compile(r"[\u3400-\u9fff\uf900-\ufaff\u3007]")
-
-_s2t_converter = None
-_s2t_failed = False
-
-_S2T_RUN_RE = re.compile(r"[\u3400-\u9fff\uf900-\ufaff\u3007]+")
-
-
-def _simplified_to_traditional(text):
-    """Convert Simplified characters to Traditional; no-op with opencc missing.
-
-    Conversion is applied per hanzi run, and only when the run contains at
-    least one genuinely Simplified character. Runs that are already fully
-    Traditional are passed through untouched, which protects them from
-    OpenCC's phrase dictionary (it would otherwise rewrite e.g. 合家庭
-    to 閤家庭) and keeps the conversion idempotent."""
-    global _s2t_converter, _s2t_failed
-    if _s2t_failed or not text or not _HANZI_RE.search(text):
-        return text
-    if _s2t_converter is None:
-        try:
-            from opencc import OpenCC
-        except ImportError:
-            _s2t_failed = True
-            print("opencc is not installed — Chinese stays as typed "
-                  "(pip install opencc-python-reimplemented)")
-            return text
-        _s2t_converter = OpenCC("s2tw")
-    rebuilt = ""
-    position = 0
-    for match in _S2T_RUN_RE.finditer(text):
-        rebuilt += text[position:match.start()]
-        run = match.group(0)
-        if any(_s2t_converter.convert(ch) != ch for ch in run):
-            rebuilt += _s2t_converter.convert(run)
-        else:
-            rebuilt += run  # already Traditional — leave exactly as-is
-        position = match.end()
-    rebuilt += text[position:]
-    return rebuilt
-
-
-_pinyin_failed = False
-
-
-def _generate_pinyin(hanzi):
-    """Build tone-marked pinyin for a hanzi phrase; "" with pypinyin missing."""
-    global _pinyin_failed
-    if _pinyin_failed:
-        return ""
-    try:
-        from pypinyin import Style, lazy_pinyin
-    except ImportError:
-        _pinyin_failed = True
-        print("pypinyin is not installed — pinyin left empty "
-              "(pip install pypinyin)")
-        return ""
-    # Keep only letters, tone marks, "/", spaces and apostrophes in generated
-    # pinyin — no punctuation that could break re-detection on the next run.
-    raw = "".join(lazy_pinyin(hanzi, style=Style.TONE, errors=lambda chunk: chunk))
-    raw = raw.replace("／", "/")
-    return "".join(ch for ch in raw if ch in " '/" or unicodedata.category(ch) in ("Ll", "Lu", "Mn"))
-
-
-def _looks_like_pinyin(value):
-    """Heuristic: pinyin is latin letters with tone marks/separators, no hanzi."""
-    value = value.strip()
-    if not value or not re.search(r"[A-Za-z]", value):
-        return False
-    for ch in value:
-        if ch in " '/" or ch.isdigit() or unicodedata.category(ch) in ("Ll", "Lu", "Mn"):
-            continue
-        return False
-    return True
-
-
-def _normalize_single_chinese(text):
-    """One Chinese entry -> Traditional + optional (pinyin), keeping existing pinyin."""
-    if not text or not _HANZI_RE.search(text):
-        return text
-    pinyin = None
-    core = text
-    match = re.match(r"^(.*\S)\s*[（(]\s*([^（）()]*)[）)]\s*$", text)
-    if match:
-        candidate = match.group(2).strip()
-        if candidate and _looks_like_pinyin(candidate):
-            pinyin = candidate
-            core = match.group(1).strip()
-    traditional = _simplified_to_traditional(core)
-    if not pinyin:
-        pinyin = _generate_pinyin(traditional)
-    return "%s (%s)" % (traditional, pinyin) if pinyin else traditional
-
-
-def normalize_chinese_entry(text):
-    """Normalize a whole Chinese field: comma-separated entries are
-    handled individually, non-Chinese text is returned unchanged."""
-    text = (text or "").strip()
-    if not text or not _HANZI_RE.search(text):
-        return text
-    parts = re.split(r"([,，])", text)  # keep the separator tokens
-    out = []
-    for index, part in enumerate(parts):
-        if index % 2 or not part.strip():
-            out.append(part)
-            continue
-        strip = part.lstrip()
-        out.append(part[:len(part) - len(strip)] + _normalize_single_chinese(strip))
-    return "".join(out)
-
-
-def split_chinese_entries(text):
-    """Parse a words.chinese value into its comma-separated entries.
-
-    Returns a list of dicts with:
-      entry_index  position of the entry within the original field
-      core         hanzi part with any "(pinyin)" suffix removed
-      pinyin       the stored pinyin ("" when absent)
-      display      the entry exactly as stored (for the breakdown header)
-    Entries without any hanzi are skipped."""
-    entries = []
-    for index, part in enumerate(re.split(r"[,，]", text or "")):
-        part = part.strip()
-        if not part or not _HANZI_RE.search(part):
-            continue
-        core = part
-        pinyin = ""
-        match = re.match(r"^(.*\S)\s*[（(]\s*([^（）()]*)[）)]\s*$", part)
-        if match and _looks_like_pinyin(match.group(2).strip()):
-            core = match.group(1).strip()
-            pinyin = match.group(2).strip()
-        entries.append({
-            "entry_index": index,
-            "core": core,
-            "pinyin": pinyin,
-            "display": part,
-        })
-    return entries
-
-
-def _contextual_pinyin(chars):
-    """Tone-marked pinyin for each hanzi in a run, read in word context so
-    polyphones (行 xíng "to go" vs háng "row") resolve like the real word.
-    Falls back to the per-character generator and to "" — never raises."""
-    if not chars:
-        return []
-    try:
-        from pypinyin import Style, pinyin as _pinyin
-    except ImportError:
-        return [_generate_pinyin(ch) for ch in chars]
-    readings = _pinyin("".join(chars), style=Style.TONE)
-    return [(item[0] if item else "") for item in readings]
-
-
-_PINYIN_INITIALS = set("bpmfdtnlgkhjqxzcsyw")
-_PINYIN_CODA = set("ngr")
-
-
-def _split_pinyin_syllables(pinyin):
-    """Split a run-on tone-marked pinyin string ("chéngjì") into syllables.
-
-    Best effort, following standard pinyin spelling rules: syllables start at
-    an initial consonant, n/ng/r close a syllable, and apostrophes separate
-    syllables that start with a vowel. Neutral-tone syllables (no tone mark)
-    are kept as-is."""
-    text = (pinyin or "").strip()
-    if not text:
-        return []
-    chars = list(text)
-    syllables = []
-    current = ""
-    for index, ch in enumerate(chars):
-        if ch in ("'", " ", "/"):
-            if current:
-                syllables.append(current)
-                current = ""
-            continue
-        if ch not in _PINYIN_INITIALS:  # vowels and tone marks
-            current += ch
-            continue
-        if not current:
-            current = ch
-            continue
-        previous = chars[index - 1]
-        if ch == "h" and previous in "csz":  # inside the sh/zh/ch clusters
-            current += ch
-            continue
-        if ch == "n":
-            nxt = chars[index + 1] if index + 1 < len(chars) else ""
-            if nxt and nxt not in _PINYIN_INITIALS:  # a vowel follows -> initial
-                syllables.append(current)
-                current = ch
-                continue
-        if ch in _PINYIN_CODA:  # n/ng/r closing the syllable
-            current += ch
-            continue
-        syllables.append(current)
-        current = ch
-    if current:
-        syllables.append(current)
-    return [syl[0].lower() + syl[1:] if syl else syl for syl in syllables]
-
-
-def _hanzi_glosses(conn):
-    """Load the shared per-character dictionary: hanzi char -> info dict."""
-    glosses = {}
-    for row in conn.execute(
-        "SELECT hanzi, simplified, pinyin, english, myanmar, reading_note, source FROM hanzi"
-    ):
-        glosses[row[0]] = {
-            "simplified": row[1] or "",
-            "pinyin": row[2] or "",
-            "english": row[3] or "",
-            "myanmar": row[4] or "",
-            "note": row[5] or "",
-            "source": row[6] or "",
-        }
-    return glosses
-
-
-def _entry_rows(entry, glosses, whole):
-    """Compute the word_chars rows for one comma-separated entry.
-
-    Returns (position, hanzi, pinyin, english, myanmar, note) tuples.
-    `whole` renders the entry as a single unit; otherwise one row is produced
-    per hanzi code point (spaces/punctuation are dropped)."""
-    core = entry["core"]
-    hanzi_chars = _HANZI_RE.findall(core)
-    if whole or len(hanzi_chars) <= 1:
-        pinyin = entry["pinyin"] or "".join(_contextual_pinyin(hanzi_chars))
-        info = glosses.get("".join(hanzi_chars)) or glosses.get(core) or {}
-        return [(0, core, pinyin, info.get("english", ""), info.get("myanmar", ""),
-                 info.get("note", ""))]
-    readings = _contextual_pinyin(hanzi_chars)
-    # The stored word pinyin comes from the dictionary and is read in this
-    # word's context — prefer it per character when the syllable counts line
-    # up (this keeps e.g. 績 = jì in 成績 instead of the bare-character jī).
-    stored = _split_pinyin_syllables(entry["pinyin"]) if entry["pinyin"] else []
-    if len(stored) == len(hanzi_chars):
-        readings = stored
-    rows = []
-    for position, char in enumerate(hanzi_chars):
-        info = glosses.get(char, {})
-        rows.append((position, char, readings[position] if position < len(readings) else "",
-                     info.get("english", ""), info.get("myanmar", ""), info.get("note", "")))
-    return rows
-
-
-def rebuild_word_chars(conn, word_ids=None):
-    """(Re)compute word_chars rows from words.chinese + the hanzi dictionary.
-
-    Split rules ("a wrong split is worse than no split"):
-      - single-character entries always render as one row;
-      - 'whole' mode renders each entry as one unit;
-      - otherwise an entry is split per character only when every character
-        is present in the shared hanzi dictionary (transliterations and bound
-        morphemes whose characters are unknown stay whole).
-
-    Idempotent: a word's rows are replaced only when they actually changed.
-    word_ids=None rebuilds every word; an empty list rebuilds nothing.
-    Returns the number of words whose rows were rewritten."""
-    glosses = _hanzi_glosses(conn)
-    if word_ids is None:
-        words = conn.execute(
-            "SELECT id, chinese, breakdown_mode FROM words "
-            "WHERE chinese IS NOT NULL AND chinese != ''").fetchall()
-    else:
-        words = []
-        # Chunk to stay under SQLITE_MAX_VARIABLE_NUMBER (999 on older builds).
-        for start in range(0, len(word_ids), 500):
-            chunk = word_ids[start:start + 500]
-            words.extend(conn.execute(
-                "SELECT id, chinese, breakdown_mode FROM words WHERE id IN (%s)"
-                % ",".join("?" * len(chunk)), chunk).fetchall())
-    changed = 0
-    for word_id, chinese, mode in words:
-        computed = []
-        for entry in split_chinese_entries(chinese):
-            chars = _HANZI_RE.findall(entry["core"])
-            whole = (mode == "whole") or (
-                len(chars) > 1 and any(ch not in glosses for ch in chars))
-            for row in _entry_rows(entry, glosses, whole):
-                computed.append((entry["entry_index"],) + row)
-        existing = [
-            tuple(v if v is not None else "" for v in row)
-            for row in conn.execute(
-                "SELECT entry_index, position, hanzi, pinyin, english, myanmar, note "
-                "FROM word_chars WHERE word_id=? ORDER BY entry_index, position",
-                (word_id,))
-        ]
-        if existing != computed:
-            conn.execute("DELETE FROM word_chars WHERE word_id=?", (word_id,))
-            conn.executemany(
-                "INSERT INTO word_chars (word_id, entry_index, position, hanzi, "
-                "pinyin, english, myanmar, note) VALUES (?,?,?,?,?,?,?,?)",
-                [(word_id,) + row for row in computed])
-            changed += 1
-    return changed
-
-
-def load_word_breakdown(word_id):
-    """Everything the breakdown dialog needs for one word.
-
-    Returns (chinese, myanmar, mode, entries, rows) or None when the word has
-    no Chinese text. Words saved before a breakdown rebuild get their rows
-    computed on the fly."""
-    conn = sqlite3.connect(DB_FILE)
-    try:
-        row = conn.execute(
-            "SELECT chinese, myanmar, breakdown_mode FROM words WHERE id=?", (word_id,)
-        ).fetchone()
-        if not row or not (row[0] or "").strip():
-            return None
-        chinese, myanmar, mode = row[0], row[1] or "", row[2] or "auto"
-        rows = conn.execute(
-            "SELECT entry_index, position, hanzi, pinyin, english, myanmar, note "
-            "FROM word_chars WHERE word_id=? ORDER BY entry_index, position",
-            (word_id,)).fetchall()
-        if not rows:
-            rebuild_word_chars(conn, [word_id])
-            conn.commit()
-            rows = conn.execute(
-                "SELECT entry_index, position, hanzi, pinyin, english, myanmar, note "
-                "FROM word_chars WHERE word_id=? ORDER BY entry_index, position",
-                (word_id,)).fetchall()
-        return chinese, myanmar, mode, split_chinese_entries(chinese), rows
-    finally:
-        conn.close()
-
-
-def _http_get(url, timeout=10, attempts=3):
-    """GET ``url`` with a small retry/backoff.
-
-    One slow or flaky response no longer discards a whole lookup: network
-    errors, timeouts and HTTP 5xx are retried with 0.5s/1s delays; 4xx is a
-    real answer from the site and is raised immediately."""
-    scheme = urllib.parse.urlparse(url).scheme
-    if scheme not in ("http", "https"):
-        raise ValueError("Only http/https URLs are allowed")
-    req = urllib.request.Request(url, headers=HTTP_HEADERS)
-    attempts = max(1, attempts)
-    last_error = None
-    for attempt in range(attempts):
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return resp.read().decode("utf-8", "replace")
-        except urllib.error.HTTPError as exc:
-            if exc.code < 500:
-                raise
-            last_error = exc
-        except urllib.error.URLError as exc:
-            last_error = exc
-        if attempt + 1 < attempts:
-            time.sleep(min(0.5 * (2 ** attempt), 2.0))
-    raise last_error
-
-
-# Unambiguous Zawgyi indicators that never appear in valid Unicode Burmese:
-#  - syllable-initial E vowel (U+1031) or medials (U+103B–U+103E), which
-#    Zawgyi stores visually BEFORE the consonant instead of logically AFTER;
-#  - E vowel (U+1031) followed by a medial (Unicode always puts medials first);
-#  - Zawgyi-only codepoints (U+1060–U+1097: ra/kinzi/aukmyit/stacked forms);
-#  - virama (U+1039) not followed by a consonant (Zawgyi uses U+1039 for asat).
-_ZAWGYI_RE = re.compile(
-    r"(?:^|[\s(\['\"/,၊။\-])[\u1031\u103b-\u103e]"
-    r"|\u1031[\u103b-\u103e]"
-    r"|[\u1060-\u1097]"
-    r"|\u1039(?:$|[^\u1000-\u1021])"
-)
-
-
-def looks_like_zawgyi(text):
-    """True when Myanmar ``text`` is probably Zawgyi-encoded.
-
-    Detection only — converting stays a manual step (done by the user's
-    keyboard/converter) because a half-converted gloss is worse than a
-    blocked one."""
-    return bool(_ZAWGYI_RE.search(text or ""))
-
-
-def like_pattern(value):
-    """LIKE pattern wrapping ``value``; % and _ are escaped as literals.
-
-    A literal % in a word must not match everything, and a bare % must not
-    match nothing."""
-    escaped = value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-    return f"%{escaped}%"
-
-
-def search_clauses(term):
-    """(sql, params) matching ``term`` across the word fields AND the
-    per-character Myanmar glosses — searching "အောင်မြင်မှု" finds 成績
-    via 績 (feature-do.md §12 Q4).
-
-    Word level: english / myanmar / category / chinese. Character level:
-    word_chars.myanmar (the snapshot shown in the dialog) and hanzi.myanmar
-    (the shared dictionary). The library stores Traditional Chinese, so the
-    Simplified spelling is always searched too."""
-    chinese_variants = [term]
-    converted = _simplified_to_traditional(term)
-    if converted != term:
-        chinese_variants.append(converted)
-    chinese_alts = " OR ".join(["chinese LIKE ? ESCAPE '\\'"] * len(chinese_variants))
-    clause = (
-        "(english LIKE ? ESCAPE '\\' OR myanmar LIKE ? ESCAPE '\\' "
-        "OR category LIKE ? ESCAPE '\\' OR %s "
-        "OR words.id IN (SELECT word_id FROM word_chars "
-        "WHERE myanmar LIKE ? ESCAPE '\\') "
-        "OR words.id IN (SELECT c2.word_id FROM word_chars c2 "
-        "JOIN hanzi h ON h.hanzi = c2.hanzi "
-        "WHERE h.myanmar LIKE ? ESCAPE '\\'))"
-    ) % chinese_alts
-    params = [like_pattern(term)] * 3
-    params.extend(like_pattern(variant) for variant in chinese_variants)
-    params.extend([like_pattern(term)] * 2)
-    return clause, params
-
-
-def _strip_tags(fragment):
-    text = re.sub(r"<[^>]+>", " ", fragment)
-    text = html.unescape(text)
-    return re.sub(r"\s+", " ", text).strip()
-
-
-def _myordbok_og_meanings(page):
-    """Definitions from the current MyOrdbok layout, where the page is
-    rendered client-side and the meanings live in the og:description meta:
-    '"gold" in Myanmar (noun, adjective): ရွှေ, ငွေ အမြောက်အမြား, …'."""
-    og = re.search(r'<meta property="og:description" content="([^"]*)"', page or "")
-    if not og:
-        return []
-    content = html.unescape(og.group(1))
-    start = None
-    for index, ch in enumerate(content):
-        if "\u1000" <= ch <= "\u109f":  # first Myanmar glyph = start of meanings
-            start = index
-            break
-    if start is None:
-        return []
-    return [p.strip() for p in re.split(r"[,၊]", content[start:]) if p.strip()]
-
-
-_MYANMAR_CONNECTIVES = ("သို့မဟုတ်", "ထို့အပြင်", "ပြီးနောက်")
-
-
-def _sqlite_ro_uri(path):
-    """Read-only file: URI for SQLite, robust to %, ?, # in the path."""
-    return pathlib.Path(path).resolve().as_uri() + "?mode=ro"
-
-
-def myanmar_definition_fragments(definition, limit=2):
-    """First distinct Myanmar meaning fragments of a dictionary definition.
-
-    Ornagai separates synonyms with '၊' / ',' and ends a sense with '။';
-    leading connectives ("or", "also") are dropped so a fragment starts
-    with the meaning itself."""
-    fragments = []
-    for chunk in re.split(r"[၊,;、]|။", definition or ""):
-        chunk = chunk.strip(" .…")
-        for connective in _MYANMAR_CONNECTIVES:
-            if chunk.startswith(connective + " "):
-                chunk = chunk[len(connective):].strip()
-        # a split inside a parenthetical leaves an unbalanced fragment
-        # ("(အထူးသဖြင့် မုန့်") — keep only the part before the bracket
-        if chunk.count("(") != chunk.count(")"):
-            chunk = chunk.split("(")[0].strip(" .…")
-        if chunk.count("[") != chunk.count("]"):
-            chunk = chunk.split("[")[0].strip(" .…")
-        if not chunk or not any("\u1000" <= ch <= "\u109f" for ch in chunk):
-            continue
-        if chunk not in fragments:
-            fragments.append(chunk)
-        if len(fragments) >= limit:
-            break
-    return fragments
-
-
-# irregular short forms that generic -s/-es folding would mangle
-_SHORT_FOLDS = {"does": "do", "goes": "go", "has": "have", "its": "it"}
-# -ed words that are not past tenses: dropping the "d" would hit an
-# unrelated word (seed→see, shed→she)
-_NO_ED_FOLD = frozenset("""
-    breed creed deed feed heed need reed seed speed steed weed
-    shed sled
-""".split())
-
-
-def _word_variants(term):
-    """Cheap inflection folding: notes→note, boxes→box, running→run.
-
-    Order matters: the first variant that exists wins, so the likely form
-    comes before the bare stem ("used" → "use" before "us"). Short words
-    (is, us, as) are left alone — dropping the "s" would hit a letter."""
-    variants = [term]
-    if term in _SHORT_FOLDS:
-        variants.append(_SHORT_FOLDS[term])
-    if term.endswith("ies") and len(term) > 4:
-        variants.append(term[:-3] + "y")     # studies→study
-    if term.endswith("ied") and len(term) > 4:
-        variants.append(term[:-3] + "y")     # tried→try
-    if term.endswith("s") and not term.endswith("ss") and len(term) > 3:
-        variants.append(term[:-1])          # notes→note
-    if term.endswith("es") and len(term) > 3:
-        variants.append(term[:-2])          # boxes→box
-    if term.endswith("ing") and len(term) > 5:
-        stem = term[:-3]
-        variants.append(stem + "e")         # making→make
-        variants.append(stem)
-        if len(stem) > 2 and stem[-1] == stem[-2]:
-            variants.append(stem[:-1])      # running→run
-    if term.endswith("ed") and len(term) > 3 and term not in _NO_ED_FOLD:
-        variants.append(term[:-1])          # used→use, hated→hate, tied→tie
-        if len(term) > 4:
-            stem = term[:-2]
-            variants.append(stem)
-            if len(stem) > 2 and stem[-1] == stem[-2]:
-                variants.append(stem[:-1])  # stopped→stop
-    seen = []
-    for variant in variants:
-        if variant and variant not in seen:
-            seen.append(variant)
-    return seen
-
-
-def lookup_myanmar_local(term):
-    """Offline English→Myanmar lookup in the optional Ornagai export.
-
-    Returns up to two Myanmar meaning fragments joined with ' ၊ ', or None
-    when the dictionary is absent or has no entry (callers then fall back
-    to the online services)."""
-    term = (term or "").strip().lower()
-    if not term:
-        return None
-    path = ORNAGAI_DB
-    if not os.path.isfile(path):
-        return None
-    uri = _sqlite_ro_uri(path)
-    rows = []
-    try:
-        conn = sqlite3.connect(uri, uri=True, timeout=2)
-    except sqlite3.Error:
-        return None
-    try:
-        for candidate in _word_variants(term):
-            rows = conn.execute(
-                "SELECT s.pos, s.definition_my FROM entries e "
-                "JOIN senses s ON s.entry_id = e.id "
-                "WHERE e.headword_lc = ? ORDER BY s.sense_no LIMIT 3",
-                (candidate,)).fetchall()
-            if rows:
-                break
-    except sqlite3.Error:
-        return None
-    finally:
-        conn.close()
-    fragments = []
-    for _pos, definition in rows:
-        for piece in myanmar_definition_fragments(definition):
-            if piece not in fragments:
-                fragments.append(piece)
-        if len(fragments) >= 2:
-            break
-    return " ၊ ".join(fragments[:2]) or None
-
-
-def search_ornagai(term, limit=8):
-    """Dictionary matches for a search term: [(headword, definition), ...].
-
-    Exact headwords win, then index-friendly prefix matches, then a substring
-    scan. Used by the GUI when the library search finds nothing."""
-    term = (term or "").strip().lower()
-    if not term or not os.path.isfile(ORNAGAI_DB):
-        return []
-    try:
-        conn = sqlite3.connect(_sqlite_ro_uri(ORNAGAI_DB), uri=True, timeout=2)
-    except sqlite3.Error:
-        return []
-    try:
-        entries = []
-        for candidate in _word_variants(term):
-            entries = conn.execute(
-                "SELECT id, headword FROM entries WHERE headword_lc = ? "
-                "ORDER BY headword, id LIMIT ?",
-                (candidate, limit)).fetchall()
-            if entries:
-                break
-        if not entries:
-            # Range predicate keeps using idx_entries_hw (LIKE ... ESCAPE does not).
-            entries = conn.execute(
-                "SELECT id, headword FROM entries "
-                "WHERE headword_lc >= ? AND headword_lc < ? "
-                "ORDER BY headword_lc, headword, id LIMIT ?",
-                (term, term + "\U0010FFFF", limit)).fetchall()
-        if not entries and len(term) >= 3:
-            entries = conn.execute(
-                "SELECT id, headword FROM entries WHERE instr(headword_lc, ?) > 0 "
-                "ORDER BY LENGTH(headword), headword, id LIMIT ?",
-                (term, limit)).fetchall()
-        by_headword = {}
-        for entry_id, headword in entries:
-            display, fragments = by_headword.setdefault(
-                headword.lower(), (headword, []))
-            for (definition,) in conn.execute(
-                    "SELECT definition_my FROM senses WHERE entry_id=? "
-                    "ORDER BY sense_no LIMIT 3", (entry_id,)):
-                for piece in myanmar_definition_fragments(definition):
-                    if piece not in fragments and len(fragments) < 3:
-                        fragments.append(piece)
-        return [
-            (display, normalize_myanmar_text(" ၊ ".join(fragments)))
-            for display, fragments in by_headword.values() if fragments
-        ]
-    except sqlite3.Error:
-        return []
-    finally:
-        conn.close()
-
-
-def lookup_myanmar_detailed(term):
-    """(definition, source) — source is 'offline', 'online', or None.
-
-    The UI uses the source to say where the answer came from, so the
-    local-dictionary path is tried first and reported honestly."""
-    local = lookup_myanmar_local(term)
-    if local:
-        return local, "offline"
-    online = _lookup_myanmar_online(term)
-    return (online, "online") if online else (None, None)
-
-
-def lookup_myanmar(term):
-    return lookup_myanmar_detailed(term)[0]
-
-
-def _lookup_myanmar_online(term):
-    try:
-        page = _http_get(MYORDBOK_URL + urllib.parse.quote_plus(term))
-    except Exception:
-        page = ""
-    # Current layout (client-rendered): meanings are in the og:description meta.
-    for candidate in _myordbok_og_meanings(page):
-        return candidate
-    meanings = re.findall(r'<div class="mean">\s*<p>(.*?)</p>', page, re.S)
-    candidates = [_strip_tags(m) for m in meanings if _strip_tags(m)]
-    for candidate in candidates:
-        if any("\u1000" <= ch <= "\u109f" for ch in candidate):
-            if candidate.startswith("~"):
-                parts = [p for p in candidate[1:].split()
-                         if any("\u1000" <= ch <= "\u109f" for ch in p)]
-                if parts:
-                    return " ".join(parts)
-            return candidate
-    if candidates:
-        return candidates[0]
-    try:
-        _pace_remote_request()
-        page = _http_get(ORNAGAI_URL + urllib.parse.quote_plus(term) + "&return=json")
-        data = json.loads(page)
-        if isinstance(data, list) and data and isinstance(data[0], dict):
-            for key in ("definition", "myanmar", "meaning"):
-                value = str(data[0].get(key) or "").strip()
-                if value:
-                    return value
-    except Exception:
-        pass
-    return None
-
-
-def _chinese_match_score(definition, lowered):
-    segments = [s.strip().lower() for s in definition.split("/") if s.strip()]
-    segments = [s for s in segments if not s.startswith("cl:")]
-    best = 0
-    for seg in segments:
-        if seg == lowered:
-            best = max(best, 5)
-        elif seg == "to " + lowered:
-            best = max(best, 4)
-        elif re.match(r"%s\b" % re.escape(lowered), seg):
-            best = max(best, 3)
-    if best:
-        return best
-    if re.search(r"\b%s\b" % re.escape(lowered), definition.lower()):
-        return 2
-    if lowered in definition.lower():
-        return 1
-    return 0
-
-
-def lookup_chinese(term):
-    try:
-        page = _http_get(MDBG_URL + urllib.parse.quote_plus(term))
-    except Exception:
-        return None
-    rows = re.findall(r'<tr class="row">.*?</tr>', page, re.S)
-    if not rows:
-        return None
-    lowered = term.strip().lower()
-    candidates = []
-    fallback = None
-    for row in rows:
-        head = re.search(r'<td class="head">(.*?)</td>', row, re.S)
-        defs = re.search(r'<td class="details">\s*<div class="defs">(.*?)</div>', row, re.S)
-        if not head:
-            continue
-        hanzi_m = re.search(r'<div class="hanzi"[^>]*>(.*?)</div>', head.group(1), re.S)
-        pinyin_m = re.search(r'<div class="pinyin"[^>]*>(.*?)</div>', head.group(1), re.S)
-        if not hanzi_m:
-            continue
-        hanzi = _strip_tags(hanzi_m.group(1)).replace(" ", "")
-        pinyin = _strip_tags(pinyin_m.group(1)).replace(" ", "") if pinyin_m else ""
-        definition = _strip_tags(defs.group(1)) if defs else ""
-        tail = re.search(r'<td class="tail">(.*?)</td>', row, re.S)
-        hsk_m = re.search(r'<div class="hsk">\s*HSK\s*([0-9]+)', tail.group(1)) if tail else None
-        hsk = int(hsk_m.group(1)) if hsk_m else 99
-        candidate = f"{hanzi} ({pinyin})" if pinyin else hanzi
-        if fallback is None:
-            fallback = candidate
-        score = _chinese_match_score(definition, lowered) if lowered else 0
-        if score:
-            candidates.append((score, hsk, len(definition.split("/")), candidate))
-    if candidates:
-        candidates.sort(key=lambda c: (-c[0], c[1], c[2]))
-        return candidates[0][3]
-    return fallback
-
-
-_sound_local = threading.local()
-_sound_pace_lock = threading.Lock()
-_sound_next_request = 0.0
-_DOWNLOAD_BUSY = object()  # another thread already owns this term
-
-
-def _sound_key(term):
-    """Normalized in-flight key so 'Apple' and 'apple ' share one download."""
-    return (term or "").strip().casefold()
-
-
-def _sound_session():
-    """One opener per download thread: each worker keeps its own cookie jar
-    warm instead of sharing a CookieJar across threads."""
-    opener = getattr(_sound_local, "opener", None)
-    if opener is None:
-        cookies = urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())
-        opener = urllib.request.build_opener(cookies)
-        _sound_local.opener = opener
-    return opener
-
-
-def _pace_remote_request():
-    """Space request starts evenly across download threads."""
-    global _sound_next_request
-    with _sound_pace_lock:
-        now = time.monotonic()
-        slot = max(now, _sound_next_request)
-        _sound_next_request = slot + DOWNLOAD_INTERVAL
-    delay = slot - time.monotonic()
-    if delay > 0:
-        time.sleep(delay)
-
-
-def _parallel_run(func, items, max_workers):
-    """Yield (item, result) as daemon worker threads finish.
-
-    Plain ThreadPoolExecutor workers are joined at interpreter exit, which
-    would make the app wait out in-flight HTTP timeouts on quit; daemon
-    threads are abandoned instead."""
-    items = list(items)
-    max_workers = min(max_workers, len(items))
-    if not max_workers:
-        return
-    pending = queue.Queue()
-    finished = queue.Queue()
-    sentinel = object()
-    for item in items:
-        pending.put(item)
-    for _ in range(max_workers):
-        pending.put(sentinel)  # one sentinel per worker
-
-    def work():
-        while True:
-            item = pending.get()
-            if item is sentinel:
-                return
-            try:
-                finished.put((item, func(item)))
-            except BaseException:
-                finished.put((item, None))
-
-    for index in range(max_workers):
-        threading.Thread(target=work, name="vocapp-download-%d" % index,
-                         daemon=True).start()
-    for _ in range(len(items)):
-        yield finished.get()
-
-
-def _sound_http(url, referer=None, timeout=20):
-    scheme = urllib.parse.urlparse(url).scheme
-    if scheme not in ("http", "https"):
-        raise ValueError("Only http/https URLs are allowed")
-    headers = dict(HTTP_HEADERS)
-    if referer:
-        headers["Referer"] = referer
-    req = urllib.request.Request(url, headers=headers)
-    with _sound_session().open(req, timeout=timeout) as resp:
-        return resp.read()
-
-
-def _is_mp3(data):
-    """MP3 frames start with an ID3 tag or a synchronised frame header."""
-    return bool(data) and (data[:3] == b"ID3" or (data[0] == 0xFF and data[1] & 0xE0 == 0xE0))
-
-
-def fetch_sound(term):
-    """Download the English pronunciation MP3 for a word from MyOrdbok.
-
-    Returns the audio bytes, or None when the word has no sound (or the
-    network fails — callers treat None as "try again later")."""
-    term = (term or "").strip()
-    if not term:
-        return None
-    url = SOUND_API_URL + "?" + urllib.parse.urlencode({"q": term, "tl": "en"})
-    try:
-        _pace_remote_request()
-        data = _sound_http(url, referer=SOUND_REFERER)
-    except Exception:
-        return None
-    return data if _is_mp3(data) else None
-
-
-def get_sound(word_id):
-    """Stored MP3 bytes for a word row (or None)."""
-    conn = sqlite3.connect(DB_FILE, timeout=30)
-    try:
-        row = conn.execute("SELECT sound FROM words WHERE id=?", (word_id,)).fetchone()
-    finally:
-        conn.close()
-    return row[0] if row and row[0] else None
-
-
-def store_sound(word_id, data):
-    conn = sqlite3.connect(DB_FILE, timeout=30)
-    try:
-        conn.execute("UPDATE words SET sound=? WHERE id=?", (data, word_id))
-        conn.commit()
-    finally:
-        conn.close()
-
-
-def init_db(backup=True):
-    """Create/migrate the database.
-
-    backup=False skips the rolling-backup refresh — the data generators
-    call init_db() on scratch DBs and must not overwrite the real backup."""
-    _harden_db_permissions()
-    conn = sqlite3.connect(DB_FILE)
-    cur = conn.cursor()
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS words (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            english TEXT NOT NULL,
-            chinese TEXT DEFAULT '',
-            myanmar TEXT NOT NULL
-        )
-    """)
-    cur.execute("PRAGMA table_info(words)")
-    columns = {row[1] for row in cur.fetchall()}
-    if "category" not in columns:
-        cur.execute("ALTER TABLE words ADD COLUMN category TEXT DEFAULT 'TOEIC'")
-        cur.execute("UPDATE words SET category='TOEIC' WHERE category IS NULL OR category=''")
-    cur.execute("CREATE INDEX IF NOT EXISTS idx_words_english ON words (english)")
-    cur.execute("CREATE INDEX IF NOT EXISTS idx_words_category ON words (category)")
-    # Speed up writes/reads and keep the database recoverable on crashes.
-    cur.execute("PRAGMA journal_mode=WAL")
-    # Erase deleted content from disk instead of leaving it in free pages.
-    cur.execute("PRAGMA secure_delete=ON")
-    _migrate_myanmar_text(conn)
-    _migrate_chinese_text(conn)
-    _migrate_sound_column(conn)
-    _migrate_chinese_chars(conn)
-    _migrate_word_chars_maintenance(conn)
-    _migrate_hanzi_sources(conn)
-    conn.commit()
-    conn.close()
-    if backup:
-        backup_database_if_changed()
-
-
-def _harden_db_permissions():
-    """Restrict the database file to the current user only."""
-    try:
-        os.chmod(DB_FILE, 0o600)
-    except OSError:
-        pass  # e.g. permissions not supported on this filesystem
-
-
-BACKUP_FILE = DB_FILE.replace(".db", "") + "_backup.db"
-BACKUP_HASH_FILE = BACKUP_FILE + ".sha256"
-
-
-def _db_data_fingerprint(conn):
-    """SHA-256 over the whole words table (ordered by id) plus schema version.
-
-    Only the content matters, so touching the file without changing data
-    (indexes, WAL, metadata) does not count as a change."""
-    hasher = hashlib.sha256()
-    version = conn.execute("PRAGMA user_version").fetchone()[0]
-    hasher.update(("user_version=%d" % version).encode("utf-8"))
-    for row in conn.execute(
-        "SELECT id, english, chinese, myanmar, category FROM words ORDER BY id"
-    ):
-        hasher.update(repr(row).encode("utf-8"))
-    # Count rows that have pronunciation audio so a completed sound
-    # backfill counts as a change and gets into the backup too.
-    sound_count = conn.execute(
-        "SELECT COUNT(*) FROM words WHERE sound IS NOT NULL"
-    ).fetchone()[0]
-    hasher.update(("sound=%d" % sound_count).encode("utf-8"))
-    # The character-breakdown tables and per-word split mode are data too:
-    # curating a gloss or toggling "show as one word" must trigger a backup.
-    for row in conn.execute(
-        "SELECT word_id, entry_index, position, hanzi, pinyin, english, myanmar, note "
-        "FROM word_chars ORDER BY word_id, entry_index, position"
-    ):
-        hasher.update(repr(row).encode("utf-8"))
-    for row in conn.execute("SELECT id, breakdown_mode FROM words ORDER BY id"):
-        hasher.update(repr(row).encode("utf-8"))
-    for row in conn.execute(
-        "SELECT hanzi, pinyin, english, myanmar, reading_note, source FROM hanzi ORDER BY hanzi"
-    ):
-        hasher.update(repr(row).encode("utf-8"))
-    return hasher.hexdigest()
-
-
-def backup_database_if_changed():
-    """On startup: refresh vocabulary_backup.db only when the data changed.
-
-    Compares a fingerprint of the words table with the one recorded at the
-    last backup. If nothing changed, the backup is left untouched."""
-    try:
-        conn = sqlite3.connect(DB_FILE)
-        try:
-            fingerprint = _db_data_fingerprint(conn)
-            if os.path.exists(BACKUP_HASH_FILE):
-                with open(BACKUP_HASH_FILE, "r", encoding="utf-8") as handle:
-                    stored = handle.read().strip()
-                if stored == fingerprint:
-                    print("Database unchanged — backup is up to date")
-                    return False
-            # SQLite's backup API copies a consistent snapshot (WAL-safe).
-            destination = sqlite3.connect(BACKUP_FILE)
-            try:
-                conn.backup(destination)
-            finally:
-                destination.close()  # commit alone leaves -wal/-shm behind
-            with open(BACKUP_HASH_FILE, "w", encoding="utf-8") as handle:
-                handle.write(fingerprint)
-            print("Database changed — backup updated")
-            return True
-        finally:
-            conn.close()
-    except Exception as exc:
-        print("Backup skipped (%s)" % exc)
-        return False
-
-
-def _migrate_myanmar_text(conn):
-    """Normalize stored Myanmar text to clean NFC Unicode so it renders
-    correctly with Noto Sans Myanmar. Runs once (guarded by user_version)."""
-    version = conn.execute("PRAGMA user_version").fetchone()[0]
-    if version >= 1:
-        return
-    rows = conn.execute("SELECT id, myanmar FROM words").fetchall()
-    updated = 0
-    for word_id, mm in rows:
-        fixed = normalize_myanmar_text(mm)
-        if fixed != (mm or ""):
-            conn.execute("UPDATE words SET myanmar=? WHERE id=?", (fixed, word_id))
-            updated += 1
-    conn.execute("PRAGMA user_version=1")
-    if updated:
-        print("Normalized Myanmar text in %d row(s)" % updated)
-
-
-def _migrate_chinese_text(conn):
-    """Convert stored Chinese entries to Traditional characters with pinyin.
-    Simplified characters become Traditional, entries missing pinyin get it
-    added, and text that is already correct is left untouched. One-time,
-    guarded by user_version."""
-    version = conn.execute("PRAGMA user_version").fetchone()[0]
-    if version >= 2:
-        return
-    rows = conn.execute(
-        "SELECT id, chinese FROM words WHERE chinese IS NOT NULL AND chinese != ''"
-    ).fetchall()
-    updated = 0
-    samples = []
-    for word_id, cn in rows:
-        fixed = normalize_chinese_entry(cn)
-        if fixed != (cn or ""):
-            conn.execute("UPDATE words SET chinese=? WHERE id=?", (fixed, word_id))
-            updated += 1
-            if len(samples) < 8:
-                samples.append((cn, fixed))
-    conn.execute("PRAGMA user_version=2")
-    if updated:
-        print("Converted Chinese to Traditional + pinyin in %d row(s)" % updated)
-        for old, new in samples:
-            print("  %r -> %r" % (old, new))
-    else:
-        print("Chinese entries already use Traditional + pinyin (checked %d)" % len(rows))
-
-
-def _migrate_sound_column(conn):
-    """Add the pronunciation-audio column (MP3 bytes) for word sounds.
-    One-time, guarded by user_version."""
-    version = conn.execute("PRAGMA user_version").fetchone()[0]
-    if version >= 3:
-        return
-    columns = {row[1] for row in conn.execute("PRAGMA table_info(words)").fetchall()}
-    if "sound" not in columns:
-        conn.execute("ALTER TABLE words ADD COLUMN sound BLOB")
-        print("Added sound column for word pronunciations")
-    conn.execute("PRAGMA user_version=3")
-
-
-def _migrate_chinese_chars(conn):
-    """Create the per-character breakdown tables (feature-do.md).
-
-    The breakdown data itself is precomputed on desktop by
-    build_chinese_breakdown.py and shipped inside vocabulary.db; this
-    migration only provides the schema so the app never crashes when the
-    tables are missing. One-time, guarded by user_version."""
-    version = conn.execute("PRAGMA user_version").fetchone()[0]
-    if version >= 4:
-        return
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS hanzi (
-            hanzi        TEXT PRIMARY KEY,
-            simplified   TEXT,
-            pinyin       TEXT,
-            english      TEXT,
-            myanmar      TEXT,
-            reading_note TEXT,
-            source       TEXT DEFAULT 'cedict',
-            updated_at   TEXT
-        )
-    """)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS word_chars (
-            id          INTEGER PRIMARY KEY AUTOINCREMENT,
-            word_id     INTEGER NOT NULL REFERENCES words(id) ON DELETE CASCADE,
-            entry_index INTEGER NOT NULL,
-            position    INTEGER NOT NULL,
-            hanzi       TEXT NOT NULL,
-            pinyin      TEXT,
-            english     TEXT,
-            myanmar     TEXT,
-            note        TEXT,
-            UNIQUE(word_id, entry_index, position)
-        )
-    """)
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_word_chars_word ON word_chars(word_id)")
-    columns = {row[1] for row in conn.execute("PRAGMA table_info(words)").fetchall()}
-    if "breakdown_mode" not in columns:
-        conn.execute("ALTER TABLE words ADD COLUMN breakdown_mode TEXT DEFAULT 'auto'")
-    conn.execute("PRAGMA user_version=4")
-    print("Added hanzi/word_chars tables and breakdown_mode column")
-
-
-def _migrate_word_chars_maintenance(conn):
-    """Version 5: one-time maintenance for the breakdown tables.
-
-    Adds idx_word_chars_hanzi (used by _save_gloss's snapshot patch) and
-    removes word_chars rows orphaned before delete_word learned to clean
-    up (PRAGMA foreign_keys is off, so ON DELETE CASCADE never fired)."""
-    version = conn.execute("PRAGMA user_version").fetchone()[0]
-    # Repair: a restored/partial DB may claim any version without the
-    # tables (or words.breakdown_mode) actually present. Reset the version
-    # so _migrate_chinese_chars reruns and recreates them — skipping
-    # silently would leave the app broken forever ("no such table" in the
-    # backup fingerprint and the breakdown dialog).
-    missing = [name for name in ("hanzi", "word_chars") if not conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
-        (name,)).fetchone()]
-    columns = {row[1] for row in conn.execute("PRAGMA table_info(words)").fetchall()}
-    needs_repair = bool(missing) or "breakdown_mode" not in columns
-    if needs_repair:
-        if missing:
-            print("breakdown tables missing (%s) — recreating" % ", ".join(missing))
-        else:
-            print("words.breakdown_mode missing — recreating")
-        conn.execute("PRAGMA user_version=3")
-        _migrate_chinese_chars(conn)
-    elif version >= 5:
-        return
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_word_chars_hanzi ON word_chars(hanzi)")
-    conn.execute(
-        "DELETE FROM word_chars WHERE NOT EXISTS "
-        "(SELECT 1 FROM words WHERE words.id=word_chars.word_id)")
-    conn.execute("PRAGMA user_version=5")
-    print("Added idx_word_chars_hanzi, cleaned orphan word_chars rows")
-
-
-def _migrate_hanzi_sources(conn):
-    """Version 6: normalize legacy hanzi source values.
-
-    Rows left by the old _save_gloss/load_curated as source='curated'
-    with an EMPTY gloss are ambiguous: the old dialog wrote one on a
-    plain Enter, so they are not necessarily a deliberate "no gloss"
-    decision. Re-classify them ALL as 'note' — never auto-suggest-
-    skipped and still fillable by library seeding — so the heuristic is
-    reversible: add a real gloss row or a "-" tombstone to finalize."""
-    version = conn.execute("PRAGMA user_version").fetchone()[0]
-    if version >= 6:
-        return
-    changed = conn.execute(
-        "UPDATE hanzi SET source='note' "
-        "WHERE source='curated' AND COALESCE(myanmar,'')=''").rowcount
-    conn.execute("PRAGMA user_version=6")
-    print("Re-classified %d curated-but-empty hanzi row(s) as 'note'" % changed)
-
-
-STYLESHEET_TEMPLATE = """
-QMainWindow, QDialog, #quizBody { background: %(bg)s; }
-QLabel { color: %(text)s; }
-QCheckBox { color: %(text)s; spacing: 6px; }
-
-#header { background: %(header)s; }
-/* Header labels default to the on-header colour so a new label can't end up
-   dark-on-dark. The two ID rules below are less specific than this one, so
-   they repeat the #header id to keep their own colours. */
-#header QLabel { background: transparent; color: %(header_text)s; }
-
-#header #titleLabel {
-    color: %(header_text)s;
-    font-size: 22pt;
-    font-weight: bold;
-}
-
-#header #subtitleLabel { color: %(header_muted)s; font-size: 10pt; }
-
-#chipLabel {
-    background: %(accent)s;
-    color: %(on_accent)s;
-    font-weight: bold;
-    font-size: 10pt;
-    border-radius: 10px;
-    padding: 4px 14px;
-}
-/* The header's blanket transparent-label rule would otherwise win on
-   specificity and drop the pill background. */
-#header #chipLabel { background: %(accent)s; color: %(on_accent)s; }
-
-#card {
-    background: %(card)s;
-    border: 1px solid %(border)s;
-    border-radius: 6px;
-}
-
-#cardTitle { color: %(heading_text)s; font-weight: bold; font-size: 10pt; }
-#sectionLabel { color: %(muted)s; font-weight: bold; font-size: 9pt; }
-#hintLabel { color: %(muted)s; font-size: 9pt; }
-#mutedLabel { color: %(muted)s; font-size: 10pt; }
-
-QLineEdit {
-    background: %(card)s;
-    color: %(text)s;
-    border: 1px solid %(border)s;
-    border-radius: 4px;
-    padding: 7px 9px;
-    font-size: 11pt;
-}
-QLineEdit:focus { border: 1px solid %(accent)s; }
-
-QComboBox {
-    background: %(card)s;
-    color: %(text)s;
-    border: 1px solid %(border)s;
-    border-radius: 4px;
-    padding: 5px 9px;
-    font-size: 11pt;
-}
-QComboBox:focus { border: 1px solid %(accent)s; }
-QComboBox QAbstractItemView {
-    background: %(card)s;
-    color: %(text)s;
-    selection-background-color: %(selected)s;
-    selection-color: %(selected_text)s;
-}
-
-#accentButton {
-    background: %(accent)s;
-    color: %(on_accent)s;
-    border: none;
-    border-radius: 4px;
-    padding: 9px 16px;
-    font-weight: bold;
-    font-size: 10pt;
-}
-#accentButton:hover { background: %(accent_hover)s; }
-#accentButton:pressed { background: %(accent_hover)s; }
-#accentButton:disabled { background: %(soft)s; color: %(muted)s; }
-
-#softButton {
-    background: %(soft)s;
-    color: %(heading_text)s;
-    border: none;
-    border-radius: 4px;
-    padding: 9px 12px;
-    font-size: 10pt;
-}
-#softButton:hover { background: %(soft_hover)s; }
-#softButton:pressed { background: %(soft_hover)s; }
-
-#dangerButton {
-    background: %(danger)s;
-    color: %(danger_text)s;
-    border: none;
-    border-radius: 4px;
-    padding: 9px 12px;
-    font-size: 10pt;
-}
-#dangerButton:hover { background: %(danger_hover)s; }
-#dangerButton:pressed { background: %(danger_hover)s; }
-#dangerButton:disabled { color: %(danger_disabled)s; }
-
-QTreeWidget {
-    background: %(card)s;
-    color: %(text)s;
-    border: 1px solid %(border)s;
-    border-radius: 4px;
-    alternate-background-color: %(stripe)s;
-    font-size: 11pt;
-}
-QTreeWidget::item { height: 32px; }
-QTreeWidget::item:selected {
-    background: %(selected)s;
-    color: %(selected_text)s;
-}
-QHeaderView::section {
-    background: %(soft)s;
-    color: %(heading_text)s;
-    border: none;
-    border-right: 1px solid %(border)s;
-    padding: 7px 6px;
-    font-weight: bold;
-    font-size: 10pt;
-}
-QHeaderView::section:hover { background: %(soft_hover)s; }
-
-#statusFrame { background: %(border)s; border: none; }
-#statusLabel { background: %(border)s; color: %(muted)s; font-size: 9pt; padding: 6px 24px; }
-
-#breakdownHeader { color: %(heading_text)s; font-size: 16pt; font-weight: bold; }
-#wordMeaning { color: %(accent_text)s; font-size: 11pt; font-weight: bold; }
-#entryLabel { color: %(muted)s; font-weight: bold; font-size: 10pt; }
-#charCard {
-    background: %(card)s;
-    border: 1px solid %(border)s;
-    border-radius: 6px;
-}
-#charHanzi { color: %(heading_text)s; font-size: 20pt; font-weight: bold; background: transparent; }
-#charPinyin { color: %(accent_text)s; font-size: 11pt; background: transparent; }
-#charSimplified { color: %(muted)s; font-size: 9pt; background: transparent; }
-#charEnglish { color: %(text)s; font-size: 10pt; background: transparent; }
-#charMyanmar { color: %(text)s; font-size: 11pt; font-weight: bold; background: transparent; }
-#charNote { color: %(muted)s; font-size: 9pt; background: transparent; }
-#mutedValue { color: %(muted)s; font-size: 10pt; background: transparent; }
-#autoChip {
-    background: %(soft)s;
-    color: %(muted)s;
-    border-radius: 8px;
-    padding: 2px 10px;
-    font-size: 8pt;
-}
-#curatedChip {
-    background: %(selected)s;
-    color: %(accent_text)s;
-    border-radius: 8px;
-    padding: 2px 10px;
-    font-size: 8pt;
-}
-#blankChip {
-    background: transparent;
-    color: %(muted)s;
-    border: 1px dashed %(border)s;
-    border-radius: 8px;
-    padding: 2px 10px;
-    font-size: 8pt;
-}
-QScrollArea { background: %(bg)s; border: none; }
-
-QScrollBar:vertical {
-    background: %(scroll)s;
-    width: 12px;
-    margin: 0;
-    border: none;
-}
-QScrollBar::handle:vertical {
-    background: %(scroll_handle)s;
-    min-height: 28px;
-    border-radius: 6px;
-}
-QScrollBar::handle:vertical:hover { background: %(scroll_handle_hover)s; }
-QScrollBar:horizontal {
-    background: %(scroll)s;
-    height: 12px;
-    margin: 0;
-    border: none;
-}
-QScrollBar::handle:horizontal {
-    background: %(scroll_handle)s;
-    min-width: 28px;
-    border-radius: 6px;
-}
-QScrollBar::handle:horizontal:hover { background: %(scroll_handle_hover)s; }
-QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; }
-QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
-
-QToolTip {
-    background: %(tooltip_bg)s;
-    color: %(tooltip_text)s;
-    border: 1px solid %(border)s;
-    padding: 4px 6px;
-}
-
-QMenu {
-    background: %(card)s;
-    color: %(text)s;
-    border: 1px solid %(border)s;
-}
-QMenu::item:selected { background: %(selected)s; color: %(selected_text)s; }
-"""
-
-
-def build_stylesheet(colors):
-    """Render the widget stylesheet for one palette (see THEMES)."""
-    return STYLESHEET_TEMPLATE % colors
-
-
-def build_palette(colors):
-    """Native-widget palette so unstyled Qt parts (tooltips, dialogs, the
-    combo-box arrow, message boxes) follow the active theme too."""
-    role = QPalette.ColorRole
-    palette = QPalette()
-    palette.setColor(role.Window, QColor(colors["bg"]))
-    palette.setColor(role.WindowText, QColor(colors["text"]))
-    palette.setColor(role.Base, QColor(colors["card"]))
-    palette.setColor(role.AlternateBase, QColor(colors["stripe"]))
-    palette.setColor(role.Text, QColor(colors["text"]))
-    palette.setColor(role.Button, QColor(colors["soft"]))
-    palette.setColor(role.ButtonText, QColor(colors["heading_text"]))
-    palette.setColor(role.BrightText, QColor(colors["header_text"]))
-    palette.setColor(role.Highlight, QColor(colors["accent"]))
-    palette.setColor(role.HighlightedText, QColor(colors["on_accent"]))
-    palette.setColor(role.ToolTipBase, QColor(colors["tooltip_bg"]))
-    palette.setColor(role.ToolTipText, QColor(colors["tooltip_text"]))
-    palette.setColor(role.PlaceholderText, QColor(colors["muted"]))
-    palette.setColor(role.Link, QColor(colors["accent_text"]))
-    for disabled_role in (role.WindowText, role.Text, role.ButtonText):
-        palette.setColor(QPalette.ColorGroup.Disabled, disabled_role, QColor(colors["muted"]))
-    return palette
-
-
-def apply_theme(app, name):
-    """Apply a named theme to the whole application and return its name."""
-    name = name if name in THEMES else DEFAULT_THEME
-    colors = THEMES[name]
-    app.setPalette(build_palette(colors))
-    app.setStyleSheet(build_stylesheet(colors))
-    return name
-
-
-def _settings_store():
-    return QSettings(SETTINGS_FILE, QSettings.Format.IniFormat)
-
-
-def load_theme_name():
-    """Read the saved theme, falling back to the default when unset/garbled."""
-    try:
-        name = _settings_store().value("ui/theme", DEFAULT_THEME)
-        # A comma in the raw INI value makes QSettings return a list, which
-        # would raise TypeError on the membership test.
-        return name if isinstance(name, str) and name in THEMES else DEFAULT_THEME
-    except Exception:
-        return DEFAULT_THEME
-
-
-def save_theme_name(name):
-    """Persist the theme choice; a read-only data dir only loses the setting."""
-    if name not in THEMES:
-        return
-    try:
-        store = _settings_store()
-        store.setValue("ui/theme", name)
-        store.sync()
-        # QSettings records write failures in its status instead of raising.
-        if store.status() != QSettings.Status.NoError:
-            print("Could not save the theme preference: %s" % store.status(), file=sys.stderr)
-    except OSError as exc:
-        print("Could not save the theme preference: %s" % exc, file=sys.stderr)
-
-
-EXPORT_HEADERS = ("ID", "English", "Chinese", "Category", "Myanmar")
-
-
-def export_csv(path, rows):
-    """Export rows as UTF-8 CSV; the BOM lets Excel open Myanmar/Chinese correctly."""
-    with open(path, "w", newline="", encoding="utf-8-sig") as handle:
-        writer = csv.writer(handle)
-        writer.writerow(EXPORT_HEADERS)
-        writer.writerows(rows)
-
-
-def export_markdown(path, rows):
-    """Export rows as a Markdown table."""
-    def md_cell(value):
-        return str(value or "").replace("|", "\\|").replace("\n", " ")
-    lines = [
-        "# VocApp Vocabulary Export",
-        "",
-        "| " + " | ".join(EXPORT_HEADERS) + " |",
-        "| " + " | ".join(["---"] * len(EXPORT_HEADERS)) + " |",
-    ]
-    for row in rows:
-        lines.append("| " + " | ".join(md_cell(v) for v in row) + " |")
-    lines.append("")
-    with open(path, "w", encoding="utf-8") as handle:
-        handle.write("\n".join(lines))
-
-
-def export_excel(path, rows):
-    """Export rows as a formatted Excel workbook (requires openpyxl)."""
-    from openpyxl import Workbook
-    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
-    workbook = Workbook()
-    sheet = workbook.active
-    sheet.title = "Vocabulary"
-    sheet.append(EXPORT_HEADERS)
-    header_font = Font(bold=True, color="FFFFFF")
-    header_fill = PatternFill(fill_type="solid", start_color="13293D", end_color="13293D")
-    thin_side = Side(style="thin", color="D7E0E8")
-    cell_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
-    for column, header in enumerate(EXPORT_HEADERS, start=1):
-        cell = sheet.cell(row=1, column=column)
-        cell.font = header_font
-        cell.fill = header_fill
-        cell.border = cell_border
-        cell.alignment = Alignment(vertical="center")
-    for row in rows:
-        sheet.append(tuple(str(value or "") for value in row))
-    for number, header in enumerate(EXPORT_HEADERS, start=1):
-        width = max(len(header) + 4, 12)
-        if header == "Myanmar" or header == "English":
-            width = 40
-        elif header == "Chinese":
-            width = 30
-        column_letter = sheet.cell(row=1, column=number).column_letter
-        sheet.column_dimensions[column_letter].width = width
-        for cell in sheet[chr(ord("A") + number - 1)][1:]:
-            cell.border = cell_border
-            cell.alignment = Alignment(vertical="top", wrap_text=True)
-    sheet.freeze_panes = "A2"
-    workbook.save(path)
-
-
-def export_pdf(path, rows):
-    """Export rows as a paginated PDF table using Qt's own PDF engine."""
-    import html as _html
-    font_family = resolve_myanmar_font_family()
-    head_cells = "".join("<th>%s</th>" % _html.escape(h) for h in EXPORT_HEADERS)
-    body_cells = "".join(
-        "<tr>%s</tr>" % "".join(
-            "<td>%s</td>" % ("<br />".join(_html.escape(line) for line in str(v or "").splitlines()) or "&nbsp;")
-            for v in row)
-        for row in rows
-    )
-    style = (
-        "body{font-family:'%s';}" % font_family.replace("'", "")
-        + "table{width:100%;border-collapse:collapse;font-size:9pt;}"
-        # Qt sizes a fixed column from the widest cell on every page; the
-        # ID column is narrow, so pin it instead of letting row "1000" push it
-        "th:first-child,td:first-child{width:6%;white-space:nowrap;}"
-        "th{background:#13293d;color:#ffffff;padding:5px 6px;border:1px solid #13293d;}"
-        "td{border:1px solid #b9c9d8;padding:4px 6px;vertical-align:top;}"
-    )
-    captions = "<style>%s</style><h2>VocApp Vocabulary</h2><p>%d words &mdash; exported %s</p>" % (
-        style, len(rows), html.escape(datetime.date.today().isoformat()),
-    )
-    doc_html = captions + "<table><thead><tr>%s</tr></thead><tbody>%s</tbody></table>" % (
-        head_cells, body_cells,
-    )
-    writer = QPdfWriter(path)
-    writer.setResolution(150)
-    writer.setPageSize(QPageSize(QPageSize.PageSizeId.A4))
-    writer.setPageMargins(QMarginsF(15, 15, 15, 15), QPageLayout.Unit.Millimeter)
-    document = QTextDocument()
-    # the document's own default font decides fallbacks for glyphs the CSS
-    # family lacks, so it must be the Myanmar-capable one, not Qt's default
-    document.setDefaultFont(QFont(font_family, 10))
-    document.setDocumentMargin(0)
-    document.setHtml(doc_html)
-    document.setPageSize(QSizeF(writer.width(), writer.height()))
-    document.print_(writer)
-
-
-EXPORT_FORMATS = {
-    ".csv": (export_csv, "CSV files (*.csv)"),
-    ".xlsx": (export_excel, "Excel workbooks (*.xlsx)"),
-    ".md": (export_markdown, "Markdown files (*.md)"),
-    ".pdf": (export_pdf, "PDF files (*.pdf)"),
-}
-EXPORT_FILTER = ";;".join(filter_label for _fn, filter_label in EXPORT_FORMATS.values())
+__all__ = [
+    "BACKUP_FILE", "BACKUP_HASH_FILE", "BUNDLE_DIR", "CATEGORIES", "CJK_FONT_CANDIDATES",
+    "COLUMN_LABELS", "DATA_DIR", "DB_FILE", "DEFAULT_THEME", "DOWNLOAD_INTERVAL",
+    "DOWNLOAD_WORKERS", "EXPORT_FILTER", "EXPORT_FORMATS", "EXPORT_HEADERS", "FONT_DIR",
+    "HTTP_HEADERS", "LATIN_FONT_CANDIDATES", "LOOKUP_WORKERS", "MDBG_URL", "MULTIMEDIA_OK",
+    "MYANMAR_FONT_PRIORITY", "MYORDBOK_URL", "ORNAGAI_DB", "ORNAGAI_URL", "SEARCH_PLACEHOLDER",
+    "SETTINGS_FILE", "SOUND_API_URL", "SOUND_REFERER", "STYLESHEET_TEMPLATE", "THEMES",
+    "THEME_BLACK", "THEME_LIGHT",
+    "_DOWNLOAD_BUSY", "_HANZI_RE", "_S2T_RUN_RE", "_ZAWGYI_RE", "_chinese_match_score",
+    "_contextual_pinyin", "_db_data_fingerprint", "_entry_rows", "_find_local_noto_font",
+    "_generate_pinyin", "_hanzi_glosses", "_harden_db_permissions", "_http_get", "_is_mp3",
+    "_looks_like_pinyin", "_lookup_myanmar_online", "_migrate_chinese_chars",
+    "_migrate_chinese_text", "_migrate_hanzi_sources", "_migrate_myanmar_text",
+    "_migrate_sound_column", "_migrate_word_chars_maintenance", "_myordbok_og_meanings",
+    "_normalize_single_chinese", "_pace_remote_request", "_parallel_run", "_settings_store",
+    "_simplified_to_traditional", "_sound_http", "_sound_key", "_sound_session",
+    "_split_pinyin_syllables", "_sqlite_ro_uri", "_strip_tags", "_word_variants",
+    "apply_theme", "backup_database_if_changed", "build_palette", "build_stylesheet",
+    "build_ui_font", "connect_db", "db_session", "export_csv", "export_excel",
+    "export_markdown", "export_pdf", "fetch_sound", "get_sound", "init_db", "like_pattern",
+    "load_theme_name", "load_word_breakdown", "looks_like_zawgyi", "lookup_chinese",
+    "lookup_myanmar", "lookup_myanmar_detailed", "lookup_myanmar_local", "main",
+    "myanmar_definition_fragments", "normalize_chinese_entry", "normalize_myanmar_text",
+    "rebuild_word_chars", "resolve_myanmar_font_family", "save_theme_name", "search_clauses",
+    "search_ornagai", "split_chinese_entries", "store_sound",
+    "ChineseBreakdownDialog", "VocabApp",
+]
 
 
 class _LookupSignals(QObject):
@@ -1825,15 +250,12 @@ class ChineseBreakdownDialog(QDialog):
         simplified = {}
         if not self._rows:
             return sources, simplified
-        conn = sqlite3.connect(DB_FILE)
-        try:
+        with db_session() as conn:
             for hanzi, source, simp in conn.execute(
                     "SELECT hanzi, source, simplified FROM hanzi"):
                 sources[hanzi] = source or ""
                 if simp and simp != hanzi:
                     simplified[hanzi] = simp
-        finally:
-            conn.close()
         return sources, simplified
 
     def _reload(self):
@@ -1854,25 +276,19 @@ class ChineseBreakdownDialog(QDialog):
         if not self._word_id:
             return
         mode = "whole" if whole else "auto"
-        conn = sqlite3.connect(DB_FILE)
-        try:
+        with db_session() as conn:
             conn.execute("UPDATE words SET breakdown_mode=? WHERE id=?", (mode, self._word_id))
             rebuild_word_chars(conn, [self._word_id])
             conn.commit()
-        finally:
-            conn.close()
         self._mode = mode
         self._reload()
 
     def _rebuild(self):
         if not self._word_id:
             return
-        conn = sqlite3.connect(DB_FILE)
-        try:
+        with db_session() as conn:
             rebuild_word_chars(conn, [self._word_id])
             conn.commit()
-        finally:
-            conn.close()
         self._reload()
 
     def _save_gloss(self, char, myanmar):
@@ -1894,10 +310,8 @@ class ChineseBreakdownDialog(QDialog):
             return
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         busy = True
-        conn = None
         try:
-            conn = sqlite3.connect(DB_FILE)
-            try:
+            with db_session() as conn:
                 now = datetime.datetime.now().isoformat(timespec="seconds")
                 # An empty save is the dialog's tombstone: "no gloss".
                 gloss_source = "curated" if myanmar else "tombstone"
@@ -1943,9 +357,6 @@ class ChineseBreakdownDialog(QDialog):
                     if ids:
                         rebuild_word_chars(conn, ids)
                 conn.commit()
-            finally:
-                conn.close()
-                conn = None
         except sqlite3.Error as exc:
             QApplication.restoreOverrideCursor()
             busy = False
@@ -1953,8 +364,6 @@ class ChineseBreakdownDialog(QDialog):
                 self, "သိမ်းမရပါ", f"အဓိပ္ပာယ် မသိမ်းနိုင်ပါ —\n{exc}")
             return
         finally:
-            if conn is not None:  # only if sqlite3.connect itself raised
-                conn.close()
             if busy:  # skip when the except branch already restored it
                 QApplication.restoreOverrideCursor()
         if not persist:
@@ -2483,13 +892,12 @@ class VocabApp(QMainWindow):
 
     def _refresh_filter_options(self):
         """Add any category found in the database to the filter and editor combos."""
-        conn = sqlite3.connect(DB_FILE)
-        cats = [row[0] for row in conn.execute(
-            "SELECT DISTINCT category FROM words "
-            "WHERE category IS NOT NULL AND category != '' "
-            "ORDER BY LOWER(category)"
-        ).fetchall()]
-        conn.close()
+        with db_session() as conn:
+            cats = [row[0] for row in conn.execute(
+                "SELECT DISTINCT category FROM words "
+                "WHERE category IS NOT NULL AND category != '' "
+                "ORDER BY LOWER(category)"
+            ).fetchall()]
         for cat in cats:
             if cat not in self.known_categories:
                 self.known_categories.append(cat)
@@ -2629,12 +1037,11 @@ class VocabApp(QMainWindow):
         """Download audio for every existing word that has none (startup job)."""
         if self._backfill_running:
             return
-        conn = sqlite3.connect(DB_FILE)
-        rows = conn.execute(
-            "SELECT id, english FROM words "
-            "WHERE sound IS NULL AND TRIM(english) != '' ORDER BY id"
-        ).fetchall()
-        conn.close()
+        with db_session() as conn:
+            rows = conn.execute(
+                "SELECT id, english FROM words "
+                "WHERE sound IS NULL AND TRIM(english) != '' ORDER BY id"
+            ).fetchall()
         # Group by normalized English term: duplicate rows share one
         # download, and case variants ("Apple"/"apple") must not compete for
         # the same in-flight key.
@@ -2677,17 +1084,12 @@ class VocabApp(QMainWindow):
     def _group_has_no_sound(word_ids):
         placeholders = ",".join("?" * len(word_ids))
         try:
-            conn = sqlite3.connect(DB_FILE, timeout=30)
+            with db_session(timeout=30) as conn:
+                row = conn.execute(
+                    "SELECT COUNT(*) FROM words WHERE id IN (%s) AND sound IS NULL"
+                    % placeholders, word_ids).fetchone()
         except sqlite3.Error:
             return True
-        try:
-            row = conn.execute(
-                "SELECT COUNT(*) FROM words WHERE id IN (%s) AND sound IS NULL"
-                % placeholders, word_ids).fetchone()
-        except sqlite3.Error:
-            return True
-        finally:
-            conn.close()
         return bool(row and row[0])
 
     def _backfill_worker(self, pending):
@@ -2802,11 +1204,8 @@ class VocabApp(QMainWindow):
             self.status_label.setText("ကြိုပြသရန် တရုတ်စာလုံး ရိုက်ထည့်ပါ")
             return
         entries = split_chinese_entries(cn)
-        conn = sqlite3.connect(DB_FILE)
-        try:
+        with db_session() as conn:
             glosses = _hanzi_glosses(conn)
-        finally:
-            conn.close()
         rows = []
         for entry in entries:
             chars = _HANZI_RE.findall(entry["core"])
@@ -2846,15 +1245,12 @@ class VocabApp(QMainWindow):
         if not eng:
             self.status_label.setText("အသံအတွက် ပထမ အင်္ဂလိပ်စာလုံး ရိုက်ပါ")
             return
-        conn = sqlite3.connect(DB_FILE)
-        try:
+        with db_session() as conn:
             row = conn.execute(
                 "SELECT sound FROM words "
                 "WHERE english = ? COLLATE NOCASE AND sound IS NOT NULL LIMIT 1",
                 (eng,),
             ).fetchone()
-        finally:
-            conn.close()
         if row and row[0]:
             self._play_sound_bytes(eng, row[0])
             self.status_label.setText(f"“{eng}” အသံ ဖွင့်နေသည်")
@@ -2949,16 +1345,13 @@ class VocabApp(QMainWindow):
             return
         eng, cn, mm, cat = values
         try:
-            conn = sqlite3.connect(DB_FILE)
-            try:
+            with db_session() as conn:
                 word_id = conn.execute(
                     "INSERT INTO words (english, chinese, myanmar, category) VALUES (?,?,?,?)",
                     (eng, cn, mm, cat),
                 ).lastrowid
                 rebuild_word_chars(conn, [word_id])
                 conn.commit()
-            finally:
-                conn.close()
         except sqlite3.Error as exc:
             QMessageBox.critical(self, "သိမ်းမရပါ", f"စကားလုံး မသိမ်းနိုင်ပါ —\n{exc}")
             return
@@ -2980,11 +1373,10 @@ class VocabApp(QMainWindow):
         if not cn:
             QMessageBox.warning(self, "သတိပေးချက်", "ပထမ တရုတ်အဓိပ္ပာယ် ရိုက်ထည့်ပါ။")
             return
-        conn = sqlite3.connect(DB_FILE)
-        conn.execute("UPDATE words SET chinese=? WHERE id=?", (cn, word_id))
-        rebuild_word_chars(conn, [word_id])
-        conn.commit()
-        conn.close()
+        with db_session() as conn:
+            conn.execute("UPDATE words SET chinese=? WHERE id=?", (cn, word_id))
+            rebuild_word_chars(conn, [word_id])
+            conn.commit()
         self.ent_cn.clear()
         self.load_words()
         self.status_label.setText(f"#{word_id} စကားလုံးသို့ တရုတ်စာ ထည့်ပြီး")
@@ -3012,16 +1404,13 @@ class VocabApp(QMainWindow):
         eng, cn, mm, cat = values
         word_id = self.editing_id
         try:
-            conn = sqlite3.connect(DB_FILE)
-            try:
+            with db_session() as conn:
                 conn.execute(
                     "UPDATE words SET english=?, chinese=?, myanmar=?, category=? WHERE id=?",
                     (eng, cn, mm, cat, word_id),
                 )
                 rebuild_word_chars(conn, [word_id])
                 conn.commit()
-            finally:
-                conn.close()
         except sqlite3.Error as exc:
             QMessageBox.critical(self, "သိမ်းမရပါ", f"စကားလုံး မပြင်နိုင်ပါ —\n{exc}")
             return
@@ -3092,17 +1481,11 @@ class VocabApp(QMainWindow):
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
-        conn = sqlite3.connect(DB_FILE)
-        try:
-            # foreign_keys is off, so the ON DELETE CASCADE never fires —
-            # delete the breakdown rows explicitly.
-            conn.executemany("DELETE FROM word_chars WHERE word_id=?",
-                             [(word_id,) for word_id in ids])
+        with db_session() as conn:
+            # PRAGMA foreign_keys = ON ensures ON DELETE CASCADE removes word_chars rows.
             conn.executemany("DELETE FROM words WHERE id=?",
                              [(word_id,) for word_id in ids])
             conn.commit()
-        finally:
-            conn.close()
         self._refresh_filter_options()
         self.load_words()
         self.status_label.setText(f"စကားလုံး {len(ids)} လုံး ဖျက်ပြီး")
@@ -3135,12 +1518,11 @@ class VocabApp(QMainWindow):
             clauses.append(clause)
             params.extend(search_params)
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-        conn = sqlite3.connect(DB_FILE)
-        rows = conn.execute(
-            f"SELECT {', '.join(self.tree_columns)} FROM words {where} ORDER BY {sql_order}",
-            params,
-        ).fetchall()
-        conn.close()
+        with db_session() as conn:
+            rows = conn.execute(
+                f"SELECT {', '.join(self.tree_columns)} FROM words {where} ORDER BY {sql_order}",
+                params,
+            ).fetchall()
         return rows
 
     def load_words(self, *_args):
@@ -3277,10 +1659,8 @@ class VocabApp(QMainWindow):
         return text + detail
 
     def _total_count(self):
-        conn = sqlite3.connect(DB_FILE)
-        total = conn.execute("SELECT COUNT(*) FROM words").fetchone()[0]
-        conn.close()
-        return total
+        with db_session() as conn:
+            return conn.execute("SELECT COUNT(*) FROM words").fetchone()[0]
 
     def export_words(self):
         rows = self._current_rows()
@@ -3385,21 +1765,20 @@ class VocabApp(QMainWindow):
 
         def refresh_quiz():
             quiz_tree.clear()
-            conn = sqlite3.connect(DB_FILE)
             where = ""
             params = ()
             if category:
                 where = " WHERE LOWER(category) = LOWER(?)"
                 params = (category,)
-            rows = conn.execute(
-                "SELECT english, category, myanmar, chinese FROM words%s "
-                "ORDER BY RANDOM() LIMIT 10" % where,
-                params,
-            ).fetchall()
-            total = conn.execute(
-                "SELECT COUNT(*) FROM words%s" % where, params
-            ).fetchone()[0]
-            conn.close()
+            with db_session() as conn:
+                rows = conn.execute(
+                    "SELECT english, category, myanmar, chinese FROM words%s "
+                    "ORDER BY RANDOM() LIMIT 10" % where,
+                    params,
+                ).fetchall()
+                total = conn.execute(
+                    "SELECT COUNT(*) FROM words%s" % where, params
+                ).fetchone()[0]
             if not rows:
                 rows = [("စကားလုံး ထည့်ပါ…", "—", "", "")] if not category else []
             for number, row in enumerate(rows, start=1):
@@ -3431,51 +1810,6 @@ class VocabApp(QMainWindow):
         refresh_quiz()
         quiz.setWindowModality(Qt.WindowModality.WindowModal)
         quiz.exec()
-
-
-# First family in the chain wins for each text run, so Latin letters are
-# always drawn from a real English font instead of the Myanmar font's
-# built-in (often mismatched) Latin glyphs, e.g. "ကျွန်မ Padauk ပါ။".
-LATIN_FONT_CANDIDATES = (
-    "Segoe UI",
-    "Roboto",
-    "Noto Sans",
-    "Arial",
-    "Helvetica",
-)
-
-# Last in the chain: covers Chinese runs that neither the Latin nor the
-# Myanmar font provides.
-CJK_FONT_CANDIDATES = (
-    "Microsoft YaHei UI",
-    "Microsoft YaHei",
-    "PingFang SC",
-    "Noto Sans CJK SC",
-    "SimSun",
-)
-
-
-def build_ui_font(myanmar_family):
-    """Application font with a Latin -> Myanmar -> CJK fallback chain.
-
-    Every run of text is rendered with the first family in the chain that
-    provides its glyphs, so mixed English/Myanmar strings keep a uniform
-    look instead of showing the Myanmar font's own Latin alphabet."""
-    installed = set(QFontDatabase.families())
-    families = [myanmar_family]
-    for candidate in LATIN_FONT_CANDIDATES:
-        if candidate in installed and candidate != myanmar_family:
-            families.insert(0, candidate)
-            break
-    for candidate in CJK_FONT_CANDIDATES:
-        if candidate in installed and candidate not in families:
-            families.append(candidate)
-            break
-    font = QFont()
-    font.setFamilies(families)
-    font.setPointSize(11)
-    font.setStyleHint(QFont.StyleHint.SansSerif)
-    return font
 
 
 def main():
