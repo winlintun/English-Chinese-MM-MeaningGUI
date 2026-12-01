@@ -686,6 +686,14 @@ class TestFrontendStructure(unittest.TestCase):
         # iOS zooms the viewport when focusing inputs below 16px.
         self.assertIn("font-size: 16px", css)
 
+    def test_hidden_attribute_overrides_explicit_display(self):
+        # Flex/block containers like .overlay, .login-wrap, .offline-banner
+        # and .quiz-card use the HTML `hidden` attribute; without an explicit
+        # `[hidden]` rule, author `display: flex` overrides the UA stylesheet
+        # and leaves the breakdown modal stuck open on load.
+        css = self._read("styles.css")
+        self.assertRegex(css, r"\[hidden\]\s*\{\s*display:\s*none\s*!important;")
+
 
 if __name__ == "__main__":
     unittest.main()
