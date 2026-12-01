@@ -523,5 +523,94 @@ class TestWebDictionaryLookup(_WebServerMixin, unittest.TestCase):
         self.assertEqual(status, 400)
 
 
+class TestWebOfflineFallback(_WebServerMixin, unittest.TestCase):
+    """VOCAPP_DATABASE_URL set but the home server is unreachable.
+
+    Reads keep working from the local SQLite fallback copy; every write
+    endpoint answers 503 with an offline explanation.
+    """
+
+    def _enter_fallback(self):
+        vocapp.DATABASE_URL = "postgresql://vocapp:vocapp@127.0.0.1:1/vocapp"
+        vocapp.init_db(backup=False)
+        backend = vocapp_web.current_backend()
+        self.assertEqual(backend["mode"], "sqlite")
+        self.assertTrue(backend["read_only"])
+
+    def _leave_fallback(self):
+        vocapp.DATABASE_URL = None
+        vocapp.init_db(backup=False)
+        self.assertFalse(vocapp_web.db_read_only())
+
+    def setUp(self):
+        super().setUp()
+        self._enter_fallback()
+        self.assertEqual(self.login()[0], 200)
+
+    def tearDown(self):
+        self._leave_fallback()
+        super().tearDown()
+
+    def test_healthz_reports_read_only_fallback(self):
+        status, data = self.http("GET", "/healthz", authed=False)
+        self.assertEqual(status, 200)
+        self.assertEqual(data["db"], "sqlite")
+        self.assertTrue(data["db_read_only"])
+
+    def test_reads_still_work(self):
+        status, data = self.http("GET", "/api/words")
+        self.assertEqual(status, 200)
+        self.assertEqual(data["total"], 0)
+        status, data = self.http("GET", "/api/categories")
+        self.assertEqual(status, 200)
+        status, data = self.http("GET", "/api/quiz")
+        self.assertEqual(status, 200)
+        self.assertEqual(data["total"], 0)
+
+    def test_writes_answer_503_offline(self):
+        hanzi_path = "/api/hanzi/%s/gloss" % urllib.parse.quote("成")
+        checks = (
+            ("POST", "/api/words",
+             {"english": "apple", "myanmar": "ပန်းသီး"}),
+            ("PUT", "/api/words/1",
+             {"english": "apple", "myanmar": "ပန်းသီး"}),
+            ("DELETE", "/api/words/1", None),
+            ("POST", "/api/words/1/chinese", {"chinese": "蘋果 (píngguǒ)"}),
+            ("POST", "/api/words/1/breakdown_mode", {"mode": "whole"}),
+            ("POST", hanzi_path, {"myanmar": "ပြည့်စုံသော"}),
+        )
+        for method, path, body in checks:
+            with self.subTest(path=path):
+                status, data = self.http(method, path, body=body or {})
+                self.assertEqual(status, 503)
+                self.assertEqual(data["detail"]["code"], "offline")
+
+    def test_audio_fetch_store_is_offline_but_stored_audio_serves(self):
+        conn = sqlite3.connect(vocapp.DB_FILE)
+        try:
+            conn.execute(
+                "INSERT INTO words (english, chinese, myanmar, category) "
+                "VALUES (?,?,?,?)", ("noaudio", "", "အသံမရှိ", "TOEIC"))
+            conn.commit()
+        finally:
+            conn.close()
+        # A word without stored audio: fetching+storing needs a writable
+        # backend, so the request answers 503 instead.
+        status, _ = self.http("GET", "/api/words/1/audio?fetch=1")
+        self.assertEqual(status, 503)
+        # Serving previously stored audio is a read — allowed offline.
+        conn = sqlite3.connect(vocapp.DB_FILE)
+        try:
+            conn.execute("UPDATE words SET sound=? WHERE id=1", (b"ID3-fake",))
+            conn.commit()
+        finally:
+            conn.close()
+        status, payload, ctype = self.http(
+            "GET", "/api/words/1/audio", raw=True)
+        self.assertEqual(status, 200)
+        self.assertEqual(ctype, "audio/mpeg")
+        self.assertEqual(payload, b"ID3-fake")
+
+
 if __name__ == "__main__":
     unittest.main()

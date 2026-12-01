@@ -17,6 +17,8 @@ services:
     environment:
       - VOCAPP_WEB_PASSWORD=${VOCAPP_WEB_PASSWORD}
       - VOCAPP_DATA_DIR=/data
+      # Home-server PostgreSQL primary (optional; empty = plain SQLite).
+      - VOCAPP_DATABASE_URL=${VOCAPP_DATABASE_URL:-}
     ports:
       - "${VOCAPP_PORT:-8000}:8000"
     volumes:

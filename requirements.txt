@@ -4,6 +4,9 @@ PySide6==6.12.0
 openpyxl==3.1.5
 pypinyin==0.55.0
 opencc-python-reimplemented==0.1.7
+# PostgreSQL backend for the home server (optional at runtime — the app
+# falls back to local SQLite when psycopg is missing or the server is down).
+psycopg[binary]==3.3.9
 # Web backend (vocapp_web.py). The Docker image installs the slimmer
 # requirements-web.txt instead (no PySide6).
 fastapi==0.165.0

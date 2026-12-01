@@ -1,10 +1,21 @@
-"""SQLite connection helper (with foreign keys), migrations, backups, and breakdown DB ops."""
+"""SQLite connection helper (with foreign keys), migrations, backups, breakdown DB ops.
+
+Backend selection (home-server PostgreSQL primary, SQLite fallback):
+  * ``VOCAPP_DATABASE_URL`` (or the ``vocapp.DATABASE_URL`` override in
+    tests) selects a PostgreSQL server as the primary database.
+  * An unreachable server switches every session to the local SQLite file
+    in READ-ONLY mode, so the fallback copy never diverges.
+  * No URL configured keeps the classic local-SQLite behaviour.
+"""
 import contextlib
 import hashlib
 import os
 import sqlite3
+import threading
 
+from vocapp_core import pg as core_pg
 from vocapp_core.config import BACKUP_FILE, BACKUP_HASH_FILE, DB_FILE, resolve_setting
+from vocapp_core.pg import DatabaseError  # noqa: F401  (re-export for app code)
 from vocapp_core.text_utils import (
     _HANZI_RE,
     _contextual_pinyin,
@@ -13,6 +24,53 @@ from vocapp_core.text_utils import (
     normalize_myanmar_text,
     split_chinese_entries,
 )
+
+# Seconds spent waiting for the home server before falling back.
+PG_PROBE_TIMEOUT = 3.0
+# Seconds for per-session PostgreSQL connections (LAN latency is fine,
+# this only guards against a server dying mid-request).
+PG_SESSION_TIMEOUT = 10
+
+_NO_URL = object()
+
+_backend_state = {
+    "mode": "sqlite",     # "postgres" | "sqlite"
+    "read_only": False,   # True only in offline fallback
+    "url": "",            # active PostgreSQL URL ("" in SQLite mode)
+    "reason": "",         # why the fallback was entered
+}
+_backend_lock = threading.Lock()
+
+
+def _set_backend(mode, url="", read_only=False, reason=""):
+    with _backend_lock:
+        _backend_state.update(
+            {"mode": mode, "url": url, "read_only": read_only, "reason": reason})
+
+
+def current_backend():
+    """Copy of the active backend state (mode / read_only / url / reason)."""
+    with _backend_lock:
+        return dict(_backend_state)
+
+
+def db_read_only():
+    """True while the offline fallback serves the local SQLite file."""
+    with _backend_lock:
+        return _backend_state["read_only"]
+
+
+def current_database_url():
+    """Active PostgreSQL URL (empty = classic local SQLite mode).
+
+    Honour the ``vocapp.DATABASE_URL`` module override (tests, same
+    pattern as DB_FILE) and otherwise read the environment fresh, so
+    deployments can set it any time before launch.
+    """
+    override = resolve_setting("DATABASE_URL", _NO_URL)
+    if override is not _NO_URL:
+        return override or ""
+    return os.environ.get("VOCAPP_DATABASE_URL") or ""
 
 
 def current_db_file():
@@ -36,22 +94,65 @@ def current_backup_files():
     return backup_path, hash_path
 
 
-def connect_db(db_path=None, timeout=30.0):
-    """Open a SQLite connection to VocApp's DB with PRAGMA foreign_keys = ON."""
+def connect_db(db_path=None, timeout=30.0, query_only=False):
+    """Open a SQLite connection to VocApp's DB with PRAGMA foreign_keys = ON.
+
+    ``query_only`` is used by the offline fallback so no session can ever
+    modify the local mirror of the server data.
+    """
     path = db_path or current_db_file()
     conn = sqlite3.connect(path, timeout=timeout)
     conn.execute("PRAGMA foreign_keys = ON")
+    if query_only:
+        conn.execute("PRAGMA query_only = ON")
     return conn
+
+
+def _open_session(db_path=None, timeout=30.0):
+    """Pick the connection for db_session: PostgreSQL primary, SQLite else."""
+    if db_path is None:
+        backend = current_backend()
+        if backend["mode"] == "postgres":
+            try:
+                return core_pg.open_pg_connection(
+                    backend["url"], timeout=PG_SESSION_TIMEOUT)
+            except core_pg.DatabaseError as exc:
+                # The server died since startup: degrade this and every
+                # later session to the read-only fallback copy.
+                _enter_fallback("session could not reach the server (%s)" % exc)
+                return connect_db(query_only=True)
+        if backend["read_only"]:
+            return connect_db(query_only=True)
+    return connect_db(db_path=db_path, timeout=timeout)
 
 
 @contextlib.contextmanager
 def db_session(db_path=None, timeout=30.0):
-    """Context manager yielding a foreign-key-enabled SQLite connection."""
-    conn = connect_db(db_path=db_path, timeout=timeout)
+    """Context manager yielding the active backend's connection.
+
+    An explicit ``db_path`` always opens that SQLite file (maintenance
+    and copy engines); without one, the configured PostgreSQL backend
+    serves the session, falling back to the local SQLite file —
+    read-only when the server is unreachable.
+    """
+    conn = _open_session(db_path=db_path, timeout=timeout)
     try:
         yield conn
     finally:
         conn.close()
+
+
+def insert_returning_id(conn, sql, params):
+    """INSERT helper returning the new row id on both backends.
+
+    SQLite uses cursor.lastrowid; PostgreSQL appends RETURNING id.
+    """
+    if getattr(conn, "dialect", None) == "postgres":
+        row = conn.execute(sql + " RETURNING id", params).fetchone()
+        if row is None:
+            raise DatabaseError("INSERT did not return an id")
+        return row[0]
+    return conn.execute(sql, params).lastrowid
 
 
 def _hanzi_glosses(conn):
@@ -171,13 +272,27 @@ def load_word_breakdown(word_id):
             (word_id,),
         ).fetchall()
         if not rows:
-            rebuild_word_chars(conn, [word_id])
-            conn.commit()
-            rows = conn.execute(
-                "SELECT entry_index, position, hanzi, pinyin, english, myanmar, note "
-                "FROM word_chars WHERE word_id=? ORDER BY entry_index, position",
-                (word_id,),
-            ).fetchall()
+            try:
+                rebuild_word_chars(conn, [word_id])
+                conn.commit()
+            except sqlite3.Error:
+                # Read-only fallback (or a busy file): compute the breakdown
+                # in memory so the view still works without persisting.
+                glosses = _hanzi_glosses(conn)
+                rows = []
+                for entry in split_chinese_entries(chinese):
+                    chars = _HANZI_RE.findall(entry["core"])
+                    whole = (mode == "whole") or (
+                        len(chars) > 1 and any(ch not in glosses for ch in chars)
+                    )
+                    for entry_row in _entry_rows(entry, glosses, whole):
+                        rows.append((entry["entry_index"],) + entry_row)
+            else:
+                rows = conn.execute(
+                    "SELECT entry_index, position, hanzi, pinyin, english, myanmar, note "
+                    "FROM word_chars WHERE word_id=? ORDER BY entry_index, position",
+                    (word_id,),
+                ).fetchall()
         return chinese, myanmar, mode, split_chinese_entries(chinese), rows
 
 
@@ -230,26 +345,38 @@ def _db_data_fingerprint(conn):
 
 
 def backup_database_if_changed():
-    """On startup: refresh vocabulary_backup.db only when the data changed."""
+    """On startup: refresh vocabulary_backup.db only when the data changed.
+
+    Always snapshots the local SQLite file (the offline fallback mirror
+    when PostgreSQL is primary) — never the server, whose backups belong
+    to the server's own tooling (pg_dump etc.).
+    """
     backup_file, backup_hash_file = current_backup_files()
     try:
-        with db_session() as conn:
+        conn = connect_db()
+        try:
             fingerprint = _db_data_fingerprint(conn)
-            if os.path.exists(backup_hash_file):
-                with open(backup_hash_file, "r", encoding="utf-8") as handle:
-                    stored = handle.read().strip()
-                if stored == fingerprint:
-                    print("Database unchanged — backup is up to date")
-                    return False
-            destination = sqlite3.connect(backup_file)
+        finally:
+            conn.close()
+        if os.path.exists(backup_hash_file):
+            with open(backup_hash_file, "r", encoding="utf-8") as handle:
+                stored = handle.read().strip()
+            if stored == fingerprint:
+                print("Database unchanged — backup is up to date")
+                return False
+        destination = sqlite3.connect(backup_file)
+        try:
+            conn = connect_db()
             try:
                 conn.backup(destination)
             finally:
-                destination.close()
-            with open(backup_hash_file, "w", encoding="utf-8") as handle:
-                handle.write(fingerprint)
-            print("Database changed — backup updated")
-            return True
+                conn.close()
+        finally:
+            destination.close()
+        with open(backup_hash_file, "w", encoding="utf-8") as handle:
+            handle.write(fingerprint)
+        print("Database changed — backup updated")
+        return True
     except Exception as exc:
         print("Backup skipped (%s)" % exc)
         return False
@@ -391,9 +518,29 @@ def _migrate_hanzi_sources(conn):
 
 
 def init_db(backup=True):
-    """Create/migrate the database."""
+    """Create/migrate the database and select the active backend.
+
+    Returns True when the PostgreSQL backend is active. With a URL
+    configured but the server unreachable, the local SQLite file serves
+    reads only (writes blocked, backup untouched) until the next start.
+    """
+    url = current_database_url()
+    if url:
+        ok, reason = core_pg.pg_backend_ready(url, timeout=PG_PROBE_TIMEOUT)
+        if ok:
+            return _init_postgres(url, backup=backup)
+        _enter_fallback(reason)
+        return False
+    _init_sqlite(backup=backup)
+    _set_backend(mode="sqlite")
+    return False
+
+
+def _init_sqlite(backup=True):
+    """Create/migrate the local SQLite database (classic mode)."""
     _harden_db_permissions()
-    with db_session() as conn:
+    conn = connect_db()
+    try:
         cur = conn.cursor()
         cur.execute(
             """
@@ -423,5 +570,138 @@ def init_db(backup=True):
         _migrate_word_chars_maintenance(conn)
         _migrate_hanzi_sources(conn)
         conn.commit()
+    finally:
+        conn.close()
     if backup:
         backup_database_if_changed()
+
+
+def _enter_fallback(reason):
+    """Offline fallback: local SQLite stays readable, never writable."""
+    # Idempotent and cheap on an up-to-date file; it also prepares a
+    # fresh clone's schema before the first read-only session.
+    _init_sqlite(backup=False)
+    _set_backend(mode="sqlite", read_only=True, reason=reason)
+    print("PostgreSQL unreachable — serving the local SQLite file "
+          "read-only (%s)" % reason)
+
+
+def _init_postgres(url, backup=True):
+    """PostgreSQL primary: ensure schema, bootstrap data, refresh mirror."""
+    pg_conn = core_pg.open_pg_connection(url)
+    try:
+        core_pg.init_postgres_schema(pg_conn)
+        bootstrapped = False
+        if core_pg.pg_word_count(pg_conn) == 0:
+            bootstrapped = _bootstrap_from_sqlite(pg_conn)
+        pg_conn.commit()
+        _set_backend(mode="postgres", url=url)
+        try:
+            _refresh_sqlite_mirror(pg_conn, force=bootstrapped)
+        except Exception as exc:
+            print("SQLite mirror refresh skipped (%s)" % exc)
+    finally:
+        pg_conn.close()
+    if backup:
+        backup_database_if_changed()
+    return True
+
+
+def _bootstrap_from_sqlite(pg_conn):
+    """Fill an empty server database from the local file (first launch)."""
+    db_path = current_db_file()
+    if not os.path.exists(db_path):
+        return False
+    src = connect_db(db_path=db_path)
+    try:
+        words = src.execute("SELECT COUNT(*) FROM words").fetchone()[0]
+        if not words:
+            return False
+        print("PostgreSQL database is empty — importing %d word(s) from %s"
+              % (words, db_path))
+        core_pg.copy_sqlite_to_pg(src, pg_conn)
+        print("Import complete (words, hanzi, word_chars row counts verified)")
+        return True
+    finally:
+        src.close()
+
+
+def _mirror_marker_file():
+    return current_db_file() + ".pg-mirror.sha256"
+
+
+def _refresh_sqlite_mirror(pg_conn, force=False):
+    """Rewrite the local SQLite file from PostgreSQL (offline fallback copy).
+
+    A mirror whose content changed since the last sync (external curation
+    tools write straight to the file) is never overwritten: push or mirror
+    explicitly instead, so un-pushed edits cannot be lost silently.
+    """
+    db_path = current_db_file()
+    marker_file = _mirror_marker_file()
+    conn = connect_db(db_path=db_path)
+    try:
+        current = _db_data_fingerprint(conn)
+        stored = None
+        if os.path.exists(marker_file):
+            with open(marker_file, "r", encoding="utf-8") as handle:
+                stored = handle.read().strip()
+        if stored != current and not force:
+            print("Local SQLite file changed since the last sync — mirror "
+                  "refresh skipped (run migrate_sqlite_to_postgres.py "
+                  "--push or --mirror to reconcile)")
+            return False
+        core_pg.copy_pg_to_sqlite(pg_conn, conn)
+        conn.commit()
+        with open(marker_file, "w", encoding="utf-8") as handle:
+            handle.write(_db_data_fingerprint(conn))
+        print("SQLite fallback mirror refreshed from PostgreSQL")
+        return True
+    finally:
+        conn.close()
+
+
+def mirror_postgres_to_sqlite(url=None, force=False):
+    """Rewrite the local fallback copy from the server (manual mirror).
+
+    The dirty-mirror guard applies unless ``force``: a locally changed
+    file is never overwritten silently.
+    """
+    url = url or current_database_url()
+    if not url:
+        raise DatabaseError("no VOCAPP_DATABASE_URL configured")
+    pg_conn = core_pg.open_pg_connection(url)
+    try:
+        return _refresh_sqlite_mirror(pg_conn, force=force)
+    finally:
+        pg_conn.close()
+
+
+def push_sqlite_mirror_to_postgres(url=None):
+    """Push local SQLite edits up to the server, then re-arm the mirror.
+
+    Use after running the offline curation/import scripts (they write the
+    SQLite file directly) so their changes reach the primary database.
+    """
+    url = url or current_database_url()
+    if not url:
+        raise DatabaseError("no VOCAPP_DATABASE_URL configured")
+    pg_conn = core_pg.open_pg_connection(url)
+    try:
+        db_path = current_db_file()
+        src = connect_db(db_path=db_path)
+        try:
+            core_pg.copy_sqlite_to_pg(src, pg_conn)
+        finally:
+            src.close()
+        pg_conn.commit()
+        conn = connect_db(db_path=db_path)
+        try:
+            with open(_mirror_marker_file(), "w", encoding="utf-8") as handle:
+                handle.write(_db_data_fingerprint(conn))
+        finally:
+            conn.close()
+        print("Local data pushed to PostgreSQL")
+        return True
+    finally:
+        pg_conn.close()

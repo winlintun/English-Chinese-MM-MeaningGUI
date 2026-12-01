@@ -26,6 +26,12 @@ SETTINGS_FILE = os.path.join(DATA_DIR, "vocapp.ini")
 
 SEARCH_PLACEHOLDER = "စာလုံးရှာဖွေရန်…"
 CATEGORIES = ("TOEIC", "TextBook")
+
+# Primary PostgreSQL backend (home server). Set VOCAPP_DATABASE_URL, e.g.
+#   postgresql://vocapp:password@192.168.1.20:5432/vocapp
+# Empty (default) keeps the classic local-SQLite mode; an unreachable
+# server falls back to the local SQLite file in read-only mode.
+DATABASE_URL = os.environ.get("VOCAPP_DATABASE_URL") or ""
 COLUMN_LABELS = {
     "id": "ID",
     "english": "အင်္ဂလိပ်",

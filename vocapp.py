@@ -30,6 +30,7 @@ from vocapp_core.config import (
     CATEGORIES,
     COLUMN_LABELS,
     DATA_DIR,
+    DATABASE_URL,
     DB_FILE,
     DOWNLOAD_INTERVAL,
     DOWNLOAD_WORKERS,
@@ -58,9 +59,12 @@ from vocapp_core.db import (
     _migrate_word_chars_maintenance,
     backup_database_if_changed,
     connect_db,
+    current_backend,
+    db_read_only,
     db_session,
     get_sound,
     init_db,
+    insert_returning_id,
     load_word_breakdown,
     rebuild_word_chars,
     store_sound,
@@ -136,12 +140,12 @@ from vocapp_core.theme import (
 
 __all__ = [
     "BACKUP_FILE", "BACKUP_HASH_FILE", "BUNDLE_DIR", "CATEGORIES", "CJK_FONT_CANDIDATES",
-    "COLUMN_LABELS", "DATA_DIR", "DB_FILE", "DEFAULT_THEME", "DOWNLOAD_INTERVAL",
-    "DOWNLOAD_WORKERS", "EXPORT_FILTER", "EXPORT_FORMATS", "EXPORT_HEADERS", "FONT_DIR",
-    "HTTP_HEADERS", "LATIN_FONT_CANDIDATES", "LOOKUP_WORKERS", "MDBG_URL", "MULTIMEDIA_OK",
-    "MYANMAR_FONT_PRIORITY", "MYORDBOK_URL", "ORNAGAI_DB", "ORNAGAI_URL", "SEARCH_PLACEHOLDER",
-    "SETTINGS_FILE", "SOUND_API_URL", "SOUND_REFERER", "STYLESHEET_TEMPLATE", "THEMES",
-    "THEME_BLACK", "THEME_LIGHT",
+    "COLUMN_LABELS", "DATA_DIR", "DATABASE_URL", "DB_FILE", "DEFAULT_THEME",
+    "DOWNLOAD_INTERVAL", "DOWNLOAD_WORKERS", "EXPORT_FILTER", "EXPORT_FORMATS",
+    "EXPORT_HEADERS", "FONT_DIR", "HTTP_HEADERS", "LATIN_FONT_CANDIDATES", "LOOKUP_WORKERS",
+    "MDBG_URL", "MULTIMEDIA_OK", "MYANMAR_FONT_PRIORITY", "MYORDBOK_URL", "ORNAGAI_DB",
+    "ORNAGAI_URL", "SEARCH_PLACEHOLDER", "SETTINGS_FILE", "SOUND_API_URL", "SOUND_REFERER",
+    "STYLESHEET_TEMPLATE", "THEMES", "THEME_BLACK", "THEME_LIGHT",
     "_DOWNLOAD_BUSY", "_HANZI_RE", "_S2T_RUN_RE", "_ZAWGYI_RE", "_chinese_match_score",
     "_contextual_pinyin", "_db_data_fingerprint", "_entry_rows", "_find_local_noto_font",
     "_generate_pinyin", "_hanzi_glosses", "_harden_db_permissions", "_http_get", "_is_mp3",
@@ -165,6 +169,18 @@ __all__ = [
 
 class _LookupSignals(QObject):
     finished = Signal(str, object, str, object)   # english, mm, mm source, cn
+
+
+def _offline_notice():
+    """Message shown instead of writing while the home server is offline.
+
+    The offline fallback serves the local SQLite file read-only, so the
+    server copy and the fallback copy can never diverge.
+    """
+    if not db_read_only():
+        return None
+    return ("Home server မချိတ်ဆက်နိုင်ပါ — လက်ရှိအခြေအနေတွင် ဒေတာ ဖတ်ရုံသက်သက်သာ "
+            "အသုံးပြုနိုင်ပါသည်။ Server ပြန်လာပါက ထပ်မံ ပြင်ဆင်/ဖျက်နိုင်ပါမည်။")
 
 
 class _SearchSignals(QObject):
@@ -275,6 +291,14 @@ class ChineseBreakdownDialog(QDialog):
         """Persist the split/whole choice so exceptions are curated once."""
         if not self._word_id:
             return
+        notice = _offline_notice()
+        if notice:
+            # Read-only fallback: keep the checkbox truthful.
+            self.whole_toggle.blockSignals(True)
+            self.whole_toggle.setChecked(self._mode == "whole")
+            self.whole_toggle.blockSignals(False)
+            QMessageBox.information(self, "Server offline", notice)
+            return
         mode = "whole" if whole else "auto"
         with db_session() as conn:
             conn.execute("UPDATE words SET breakdown_mode=? WHERE id=?", (mode, self._word_id))
@@ -285,6 +309,10 @@ class ChineseBreakdownDialog(QDialog):
 
     def _rebuild(self):
         if not self._word_id:
+            return
+        notice = _offline_notice()
+        if notice:
+            QMessageBox.information(self, "Server offline", notice)
             return
         with db_session() as conn:
             rebuild_word_chars(conn, [self._word_id])
@@ -299,6 +327,10 @@ class ChineseBreakdownDialog(QDialog):
         auto-suggestion, shows a "no gloss" chip). A tombstone for a
         character missing from the dictionary persists nothing and shows
         an info message instead."""
+        notice = _offline_notice()
+        if notice:
+            QMessageBox.information(self, "Server offline", notice)
+            return
         myanmar = normalize_myanmar_text(myanmar)
         if myanmar == "-":
             myanmar = ""
@@ -584,10 +616,32 @@ class VocabApp(QMainWindow):
         self.reset_search(refresh=False)
         self._refresh_filter_options()
         self.load_words()
+        self._apply_backend_state()
         # Backfill pronunciation audio for existing words once the window
         # is up; words already having audio are skipped, so this resumes
         # where the last run left off.
         QTimer.singleShot(2000, self.start_sound_backfill)
+
+    def _apply_backend_state(self):
+        """Reflect the active database backend in the window.
+
+        PostgreSQL primary: everything works as usual (a short note that
+        the data lives on the home server). Offline fallback: reads keep
+        working but every write control is disabled, because the local
+        SQLite file is then a read-only mirror of the server data.
+        """
+        if db_read_only():
+            for button in (self.save_button, self.cancel_button, self.edit_btn,
+                           self.delete_btn, self.add_cn_btn, self.cn_breakdown_btn):
+                button.setEnabled(False)
+            self.eng_sound_btn.setEnabled(False)
+            self.status_label.setText(
+                "Home server မချိတ်ဆက်နိုင် — ဖတ်ရုံသက်သက် (server ပြန်လာမှ "
+                "ထည့်/ပြင်/ဖျက် နိုင်မည်)")
+            return
+        if current_backend()["mode"] == "postgres":
+            self.status_label.setText(
+                "Home server PostgreSQL နှင့် ချိတ်ဆက်ပြီး — ဒေတာအားလုံး server ပေါ်တွင် သိမ်းဆည်းနေသည်")
 
     def _build_header(self):
         header = QFrame(objectName="header")
@@ -796,22 +850,22 @@ class VocabApp(QMainWindow):
 
         actions = QHBoxLayout()
         actions.setSpacing(8)
-        edit_btn = QPushButton("ရွေးထားသည်ကို ပြင်ဆင် (Enter)", objectName="softButton")
-        edit_btn.clicked.connect(self.edit_word)
+        self.edit_btn = QPushButton("ရွေးထားသည်ကို ပြင်ဆင် (Enter)", objectName="softButton")
+        self.edit_btn.clicked.connect(self.edit_word)
         self.play_sound_btn = QPushButton("🔊 အသံနားထောင်", objectName="softButton")
         self.play_sound_btn.setToolTip("ရွေးထားသော စကားလုံး၏ အသံ နားထောင်ရန် (Ctrl+P)")
         self.play_sound_btn.setEnabled(False)
         self.play_sound_btn.clicked.connect(self.play_selected_sound)
-        delete_btn = QPushButton("ရွေးထားသည်ကို ဖျက်မည်", objectName="dangerButton")
-        delete_btn.clicked.connect(self.delete_word)
-        add_cn_btn = QPushButton("ရွေးထားသည်သို့ တရုတ်စာ ထည့်မည်", objectName="softButton")
-        add_cn_btn.clicked.connect(self.add_chinese)
+        self.delete_btn = QPushButton("ရွေးထားသည်ကို ဖျက်မည်", objectName="dangerButton")
+        self.delete_btn.clicked.connect(self.delete_word)
+        self.add_cn_btn = QPushButton("ရွေးထားသည်သို့ တရုတ်စာ ထည့်မည်", objectName="softButton")
+        self.add_cn_btn.clicked.connect(self.add_chinese)
         quiz_btn = QPushButton("ပုစ္ဆာ ဖွင့်မည်", objectName="accentButton")
         quiz_btn.clicked.connect(self.open_quiz)
-        actions.addWidget(edit_btn)
+        actions.addWidget(self.edit_btn)
         actions.addWidget(self.play_sound_btn)
-        actions.addWidget(delete_btn)
-        actions.addWidget(add_cn_btn)
+        actions.addWidget(self.delete_btn)
+        actions.addWidget(self.add_cn_btn)
         actions.addStretch(1)
         actions.addWidget(quiz_btn)
         layout.addLayout(actions)
@@ -1035,6 +1089,9 @@ class VocabApp(QMainWindow):
 
     def start_sound_backfill(self):
         """Download audio for every existing word that has none (startup job)."""
+        if db_read_only():
+            # Offline fallback: downloads cannot be stored, so nothing to do.
+            return
         if self._backfill_running:
             return
         with db_session() as conn:
@@ -1248,7 +1305,7 @@ class VocabApp(QMainWindow):
         with db_session() as conn:
             row = conn.execute(
                 "SELECT sound FROM words "
-                "WHERE english = ? COLLATE NOCASE AND sound IS NOT NULL LIMIT 1",
+                "WHERE LOWER(english) = LOWER(?) AND sound IS NOT NULL LIMIT 1",
                 (eng,),
             ).fetchone()
         if row and row[0]:
@@ -1270,13 +1327,17 @@ class VocabApp(QMainWindow):
         data = None
         try:
             data = fetch_sound(eng)
-            if data and word_id:
-                store_sound(word_id, data)
         except Exception:
             data = None
-        finally:
-            with self._sound_lock:
-                self._sound_downloading.discard(_sound_key(eng))
+        if data and word_id:
+            try:
+                store_sound(word_id, data)
+            except sqlite3.Error:
+                # Read-only fallback (or a busy file): play without storing;
+                # the download repeats after the server is back.
+                pass
+        with self._sound_lock:
+            self._sound_downloading.discard(_sound_key(eng))
         self.sound_signals.play_ready.emit(word_id or 0, eng, data)
 
     def _on_play_ready(self, word_id, eng, data):
@@ -1343,13 +1404,18 @@ class VocabApp(QMainWindow):
         values = self._read_form()
         if not values:
             return
+        notice = _offline_notice()
+        if notice:
+            QMessageBox.information(self, "Server offline", notice)
+            return
         eng, cn, mm, cat = values
         try:
             with db_session() as conn:
-                word_id = conn.execute(
+                word_id = insert_returning_id(
+                    conn,
                     "INSERT INTO words (english, chinese, myanmar, category) VALUES (?,?,?,?)",
                     (eng, cn, mm, cat),
-                ).lastrowid
+                )
                 rebuild_word_chars(conn, [word_id])
                 conn.commit()
         except sqlite3.Error as exc:
@@ -1365,6 +1431,10 @@ class VocabApp(QMainWindow):
         self.ent_eng.setFocus()
 
     def add_chinese(self):
+        notice = _offline_notice()
+        if notice:
+            QMessageBox.information(self, "Server offline", notice)
+            return
         found = self.selected_word()
         if not found:
             return
@@ -1400,6 +1470,10 @@ class VocabApp(QMainWindow):
     def update_word(self):
         values = self._read_form()
         if not values:
+            return
+        notice = _offline_notice()
+        if notice:
+            QMessageBox.information(self, "Server offline", notice)
             return
         eng, cn, mm, cat = values
         word_id = self.editing_id
@@ -1462,6 +1536,10 @@ class VocabApp(QMainWindow):
         self._lookup_timer.stop()
 
     def delete_word(self):
+        notice = _offline_notice()
+        if notice:
+            QMessageBox.information(self, "Server offline", notice)
+            return
         items = self.tree.selectedItems()
         if not items:
             return
@@ -1505,7 +1583,8 @@ class VocabApp(QMainWindow):
             # Words that already have audio group together.
             sql_order = f"(words.sound IS NULL) {order}, words.id DESC"
         else:
-            sql_order = f"{col} COLLATE NOCASE {order}, words.id DESC"
+            # LOWER() sorts case-insensitively on both SQLite and PostgreSQL.
+            sql_order = f"LOWER({col}) {order}, words.id DESC"
         clauses = []
         params = []
         if category:
@@ -1650,6 +1729,8 @@ class VocabApp(QMainWindow):
 
     def _with_download_status(self, text):
         """Keep the sound-download progress visible after list refreshes."""
+        if db_read_only():
+            text += " • Server offline — ဖတ်ရုံသက်သက်"
         if not self._backfill_running:
             return text
         done, total, failed = getattr(self, "_sound_progress_state", (0, 0, 0))

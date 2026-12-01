@@ -7,6 +7,42 @@
 
 ---
 
+# Report: Dec 2026 feature pass — home-server PostgreSQL primary + SQLite offline fallback
+
+**Date:** 2026-12-01
+**Scope:** `VOCAPP_DATABASE_URL` (GUI + web), `vocapp_core/pg.py` (dialect adapter),
+`vocapp_core/db.py` (backend selection + mirror/push engines), `migrate_sqlite_to_postgres.py`,
+read-only fallback UX, tests.
+
+## 1. What I checked, and how
+
+| Check | Result |
+|---|---|
+| TDD discipline | `test_vocapp_postgres.py` written first → RED (ImportError) → implementation → GREEN |
+| Unit: dialect translation (`?`→`%s`, `instr()`→`position()`, literal `%`→`%%`) | OK |
+| Unit: PG wrapper over fake connection (BYTEA→bytes, errors as `sqlite3.Error` subclass, `RETURNING id`) | OK |
+| Fallback: unreachable URL / missing driver / bad scheme → read-only SQLite; writes raise, backup skipped | OK |
+| Fallback GUI: save/edit/delete/breakdown writes blocked with Burmese notice; buttons disabled; breakdown views computed in memory; sound backfill skipped; online play survives without storing | OK |
+| Fallback web: writes → 503 `offline`, reads 200, stored audio serves, healthz reports mode | OK |
+| Real-data migration smoke (temp copy, never the real `vocabulary.db`) | 1,609 words + 10,182 hanzi + 5,853 word_chars pushed to a disposable `postgres:17` Docker server, counts verified; mirror + push + dirty-mirror guard round-tripped; insert/`RETURNING id`/delete/LIKE/`ESCAPE`/breakdown/BYTEA reads OK through the wrapper |
+| Regression suite | `QT_QPA_PLATFORM=offscreen .env/bin/python -m unittest discover` → **83 tests OK** (incl. the live-PG integration class when `VOCAPP_TEST_PG_URL` is set) |
+| Lint | `py_compile` OK; `pyflakes` clean on all changed files |
+
+## 2. Bugs found during the live-server pass (and fixed)
+
+1. `psycopg3` keeps `executemany` on the cursor, not the connection — the fake connection masked it; wrapper fixed + regression test added.
+2. psycopg parses `%` in SQL text even with server-side binding → literal `%` must be doubled; `translate_sql()` now escapes it (test added).
+3. The script held a read transaction on one PG connection while a second tried `TRUNCATE` → self-deadlock; counts now use short-lived connections and the copy engines set `lock_timeout = 10s` to fail fast.
+4. The rolling backup ran against the PG backend (`PRAGMA` error); it now always snapshots the local SQLite mirror.
+
+## 3. Safety properties
+
+- The real `vocabulary.db` was never written during the pass (git clean for all `*.db`).
+- Offline fallback opens the local file with `PRAGMA query_only` — no session can modify it, so the server copy and the fallback copy cannot diverge.
+- The startup mirror refresh refuses to overwrite a locally-changed SQLite file (fingerprint marker `vocabulary.db.pg-mirror.sha256`); `migrate_sqlite_to_postgres.py` is the explicit reconcile path (`--dry-run` / default push / `--mirror [--force]`).
+
+---
+
 ## 1. What I checked, and how
 
 | Check | Result |

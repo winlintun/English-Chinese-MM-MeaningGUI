@@ -4,3 +4,5 @@ fastapi==0.165.0
 uvicorn[standard]==0.55.0
 pypinyin==0.55.0
 opencc-python-reimplemented==0.1.7
+# Home-server PostgreSQL primary (empty VOCAPP_DATABASE_URL keeps plain SQLite).
+psycopg[binary]==3.3.9

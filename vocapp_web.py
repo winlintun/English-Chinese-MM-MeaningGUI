@@ -1,8 +1,8 @@
-"""VocApp web backend — a FastAPI app sharing the desktop GUI's SQLite DB.
+"""VocApp web backend — a FastAPI app sharing the desktop GUI's database.
 
 The server imports only ``vocapp_core`` (never ``vocapp``/PySide6), so a slim
 container image can serve the vocabulary on a home server while the desktop
-GUI keeps using the very same ``vocabulary.db``.
+GUI keeps using the very same data.
 
 Run:
     .env/bin/uvicorn vocapp_web:app --host 0.0.0.0 --port 8000
@@ -11,6 +11,8 @@ Environment:
     VOCAPP_WEB_PASSWORD   login password (empty = open access, LAN only!)
     VOCAPP_DATA_DIR       where vocabulary.db lives (same override as GUI)
     VOCAPP_WEB_SKIP_INIT_DB  set to skip the startup migrate/backup pass
+    VOCAPP_DATABASE_URL   home-server PostgreSQL primary (see vocapp_core.pg);
+                          unreachable server -> read-only SQLite fallback
 """
 import contextlib
 import datetime
@@ -25,8 +27,11 @@ from fastapi.staticfiles import StaticFiles
 
 from vocapp_core.config import CATEGORIES, FONT_DIR
 from vocapp_core.db import (
+    current_backend,
+    db_read_only,
     db_session,
     init_db,
+    insert_returning_id,
     load_word_breakdown,
     rebuild_word_chars,
     store_sound,
@@ -124,7 +129,13 @@ async def _require_login(request, call_next):
 
 @app.get("/healthz")
 def healthz():
-    return {"status": "ok", "auth": bool(current_web_password())}
+    backend = current_backend()
+    return {
+        "status": "ok",
+        "auth": bool(current_web_password()),
+        "db": backend["mode"],
+        "db_read_only": backend["read_only"],
+    }
 
 
 @app.get("/api/auth/status")
@@ -218,7 +229,24 @@ def _sort_sql(sort, order):
         return "words.id %s" % order
     if sort == "sound":
         return "(words.sound IS NULL) %s, words.id DESC" % order
-    return "%s COLLATE NOCASE %s, words.id DESC" % (sort, order)
+    # LOWER() sorts case-insensitively on both SQLite and PostgreSQL.
+    return "LOWER(%s) %s, words.id DESC" % (sort, order)
+
+
+def _ensure_writable():
+    """503 while the home server is unreachable (read-only fallback).
+
+    The fallback copy must never diverge from the server, so every
+    write endpoint stops here instead of touching the local file.
+    """
+    if db_read_only():
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "offline",
+                "message": "Home server မချိတ်ဆက်နိုင်ပါ — ဖတ်ရုံသက်သက်သာ "
+                           "အသုံးပြုနိုင်ပါသည်။ Server ပြန်လာမှ ပြင်ဆင်/ဖျက်နိုင်ပါမည်။",
+            })
 
 
 # --------------------------------------------------------------------------
@@ -264,13 +292,14 @@ def list_words(search: str = "", category: str = "", sort: str = "id",
 
 @app.post("/api/words", status_code=201)
 def create_word(body: dict):
+    _ensure_writable()
     with db_session() as conn:
         english, chinese, myanmar, category = _read_word_payload(
             body, _known_categories(conn))
-        cursor = conn.execute(
+        word_id = insert_returning_id(
+            conn,
             "INSERT INTO words (english, chinese, myanmar, category) "
             "VALUES (?,?,?,?)", (english, chinese, myanmar, category))
-        word_id = cursor.lastrowid
         rebuild_word_chars(conn, [word_id])
         conn.commit()
     return {"id": word_id}
@@ -287,6 +316,7 @@ def get_word(word_id: int):
 
 @app.put("/api/words/{word_id}")
 def update_word(word_id: int, body: dict):
+    _ensure_writable()
     with db_session() as conn:
         if not conn.execute(
                 "SELECT 1 FROM words WHERE id=?", (word_id,)).fetchone():
@@ -303,6 +333,7 @@ def update_word(word_id: int, body: dict):
 
 @app.delete("/api/words/{word_id}")
 def delete_word(word_id: int):
+    _ensure_writable()
     with db_session() as conn:
         if not conn.execute(
                 "SELECT 1 FROM words WHERE id=?", (word_id,)).fetchone():
@@ -315,6 +346,7 @@ def delete_word(word_id: int):
 
 @app.post("/api/words/{word_id}/chinese")
 def add_chinese(word_id: int, body: dict):
+    _ensure_writable()
     chinese = normalize_chinese_entry(
         normalize_myanmar_text(str(body.get("chinese") or "")))
     if not chinese:
@@ -345,6 +377,7 @@ def word_audio(word_id: int, fetch: int = 0):
     if not sound and fetch:
         # On-demand pronunciation download, exactly like the GUI's play
         # button: fetch once, store in the DB, then serve offline forever.
+        _ensure_writable()  # storing needs a writable backend
         sound = fetch_sound(english)
         if sound:
             store_sound(word_id, sound)
@@ -444,6 +477,7 @@ def word_breakdown(word_id: int):
 
 @app.post("/api/words/{word_id}/breakdown_mode")
 def set_breakdown_mode(word_id: int, body: dict):
+    _ensure_writable()
     mode = str(body.get("mode") or "")
     if mode not in ("auto", "whole"):
         raise HTTPException(status_code=400, detail="mode must be auto|whole")
@@ -466,6 +500,7 @@ def curate_gloss(char: str, body: dict):
     auto-suggestion; a gloss for a character missing from the dictionary
     tombstone-persists nothing (auto-suggestion only targets existing rows).
     """
+    _ensure_writable()
     myanmar = normalize_myanmar_text(str(body.get("myanmar") or ""))
     if myanmar == "-":
         myanmar = ""

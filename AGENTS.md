@@ -9,7 +9,7 @@ source .env/bin/activate        # venv is a folder named .env (NOT .venv)
 python vocapp.py                # desktop app
 ```
 
-- Run the automated test suite (`test_vocapp.py` + `test_vocapp_web.py`, stdlib `unittest`):
+- Run the automated test suite (`test_vocapp.py` + `test_vocapp_web.py` + `test_vocapp_postgres.py`, stdlib `unittest`):
   `QT_QPA_PLATFORM=offscreen .env/bin/python -m unittest discover -v`
 - Also verify syntax and lint: `python3 -m py_compile vocapp.py vocapp_web.py` and `pyflakes vocapp.py test_vocapp.py vocapp_web.py test_vocapp_web.py` (keep clean; see `report.md`).
 - Linux desktop entry: `./install-desktop.sh` installs a menu entry + icon that
@@ -25,6 +25,14 @@ python vocapp.py                # desktop app
 - **The DB is committed to git on purpose** (`!*.db` in .gitignore) so curated data is versioned and shareable. The DB runs in WAL mode: **checkpoint before committing** — quit the app (or run `PRAGMA wal_checkpoint(TRUNCATE);`) so transactions sitting in `vocabulary.db-wal` are not lost from the commit.
 - Startup creates a rolling backup `vocabulary_backup.db`, refreshed only when `_db_data_fingerprint()` changes. **When adding data tables, extend the fingerprint** or curation changes won't trigger backups.
 - Schema changes are numbered `_migrate_*()` functions gated by `PRAGMA user_version` (currently 6). Add a new `_migrate_...`, bump the version, call it from `init_db()`; make it idempotent. No ORM — raw sqlite3 everywhere.
+
+## Home-server PostgreSQL (primary) + SQLite fallback
+
+- `VOCAPP_DATABASE_URL` (e.g. `postgresql://user:pass@192.168.1.20:5432/vocapp`) makes the home server the **primary** database for GUI and web together. Empty = classic local SQLite. `psycopg[binary]` is optional at runtime: missing driver or unreachable server → the local SQLite file serves **read-only** (`PRAGMA query_only`), so the fallback copy can never diverge; write endpoints answer 503 (web) / blocked dialogs (GUI).
+- All app SQL flows through `db_session()` (`vocapp_core/db.py`), which yields the PG wrapper (`vocapp_core/pg.py`: `?`→`%s`, `instr()`→`position()`, BYTEA→bytes, errors raised as `sqlite3.Error` subclasses). Keep new SQL dialect-neutral (`LOWER(x)` not `COLLATE NOCASE`; LIKE patterns as params — psycopg needs `%%` for literal `%` in SQL text, `translate_sql()` handles it).
+- Startup (`init_db()`): probe (3 s) → ensure schema (`vocapp_meta.user_version=6`, the twin of the SQLite migrations) → **bootstrap** an empty server from the local file → refresh the local mirror. The mirror refresh **refuses to overwrite a locally-changed file** (fingerprint marker `vocabulary.db.pg-mirror.sha256`): after running offline curation/import scripts (`build_chinese_breakdown.py`, `import_*.py`, …) that write the SQLite file directly, push them up with `migrate_sqlite_to_postgres.py` (default mode) or refresh the file with `--mirror`.
+- `migrate_sqlite_to_postgres.py --url …` — one-time copy + reconciliation CLI (`--dry-run`, `--mirror`, `--force`). Copies preserve ids, verify row counts, fix identity sequences.
+- Optional integration test: `VOCAPP_TEST_PG_URL=… .env/bin/python -m unittest test_vocapp_postgres` (skipped without it; unit tests use an unreachable port + a fake connection).
 
 ## Text conventions
 

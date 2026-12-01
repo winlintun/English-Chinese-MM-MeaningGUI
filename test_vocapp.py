@@ -45,12 +45,17 @@ class _TempDbMixin:
         self._orig_settings = vocapp.SETTINGS_FILE
         self._orig_ornagai = vocapp.ORNAGAI_DB
         self._orig_data_dir = vocapp.DATA_DIR
+        self._orig_db_url = getattr(vocapp, "DATABASE_URL", None)
         vocapp.DATA_DIR = self._tmpdir.name
         vocapp.DB_FILE = os.path.join(self._tmpdir.name, "test_vocab.db")
         vocapp.BACKUP_FILE = os.path.join(self._tmpdir.name, "test_vocab_backup.db")
         vocapp.BACKUP_HASH_FILE = vocapp.BACKUP_FILE + ".sha256"
         vocapp.SETTINGS_FILE = os.path.join(self._tmpdir.name, "test_vocapp.ini")
         vocapp.ORNAGAI_DB = os.path.join(self._tmpdir.name, "missing_ornagai.db")
+        # Never let a stray VOCAPP_DATABASE_URL point a test at a real
+        # PostgreSQL server: every test runs in plain SQLite mode unless
+        # it overrides this attribute itself.
+        vocapp.DATABASE_URL = None
         vocapp.init_db(backup=False)
 
     def tearDown(self):
@@ -60,6 +65,7 @@ class _TempDbMixin:
         vocapp.SETTINGS_FILE = self._orig_settings
         vocapp.ORNAGAI_DB = self._orig_ornagai
         vocapp.DATA_DIR = self._orig_data_dir
+        vocapp.DATABASE_URL = self._orig_db_url
         self._tmpdir.cleanup()
 
 

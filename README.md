@@ -152,6 +152,23 @@ pronunciation audio fetched on first play and stored in the DB.
 
 `vocabulary.db` lives next to `vocapp.py` (or next to the executable in a PyInstaller build). It is created automatically on first start, so there is nothing to configure. This project commits the database to Git on purpose — it holds your curated vocabulary; commit a checkpointed copy (quit the app first so `-wal` transactions are folded in).
 
+### Optional: home-server PostgreSQL as the primary database
+
+Set `VOCAPP_DATABASE_URL` (GUI and web app both honour it) to store the vocabulary on your home server instead, e.g.:
+
+```bash
+# 1. one-time copy of the existing data (uses the repo venv)
+.env/bin/python migrate_sqlite_to_postgres.py --url 'postgresql://user:password@192.168.1.20:5432/vocapp'
+
+# 2. point the app at the server
+export VOCAPP_DATABASE_URL='postgresql://user:password@192.168.1.20:5432/vocapp'
+.env/bin/python vocapp.py
+```
+
+While the server is reachable everything is read from and written to PostgreSQL; `vocabulary.db` stays behind as the **offline fallback copy** (refreshed from the server at each start). If the server is unreachable, the app opens that local file in **read-only mode** — searching, browsing and quizzes keep working, and editing waits until the server is back, so the two copies can never diverge. Leave `VOCAPP_DATABASE_URL` empty to keep the classic plain-SQLite behaviour.
+
+After running offline curation/import scripts (`build_chinese_breakdown.py`, `import_*.py`) that write `vocabulary.db` directly, push their changes up with the same migration command (default mode); `--mirror` refreshes the local file from the server instead, and `--dry-run` only shows row counts on both sides.
+
 ## Myanmar Fonts
 
 VocApp first checks for an installed Myanmar-compatible font. If one is not available, it registers a bundled `.ttf` from the `fonts/` folder (the static Noto Sans Myanmar Regular; variable fonts are skipped). Keep `fonts/` beside `vocapp.py`, and ship it inside PyInstaller builds (`--add-data "fonts;fonts"`) so PDF export can use it too.
