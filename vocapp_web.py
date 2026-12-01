@@ -170,10 +170,11 @@ def login(body: dict):
 
 def _known_categories(conn):
     cats = list(CATEGORIES)
+    # GROUP BY (not SELECT DISTINCT) so ORDER BY LOWER(category) is valid on PostgreSQL.
     for (cat,) in conn.execute(
-            "SELECT DISTINCT category FROM words "
+            "SELECT category FROM words "
             "WHERE category IS NOT NULL AND category != '' "
-            "ORDER BY LOWER(category)"):
+            "GROUP BY category ORDER BY LOWER(category)"):
         if cat not in cats:
             cats.append(cat)
     return cats

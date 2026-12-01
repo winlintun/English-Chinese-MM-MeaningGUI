@@ -948,9 +948,9 @@ class VocabApp(QMainWindow):
         """Add any category found in the database to the filter and editor combos."""
         with db_session() as conn:
             cats = [row[0] for row in conn.execute(
-                "SELECT DISTINCT category FROM words "
+                "SELECT category FROM words "
                 "WHERE category IS NOT NULL AND category != '' "
-                "ORDER BY LOWER(category)"
+                "GROUP BY category ORDER BY LOWER(category)"
             ).fetchall()]
         for cat in cats:
             if cat not in self.known_categories:

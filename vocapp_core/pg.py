@@ -91,6 +91,10 @@ class _CursorAdapter:
     def fetchall(self):
         return [self._fix(row) for row in self._cursor.fetchall()]
 
+    def __iter__(self):
+        # Match sqlite3.Cursor so `for row in conn.execute(...)` works on PG.
+        return (self._fix(row) for row in self._cursor)
+
     @property
     def rowcount(self):
         return self._cursor.rowcount

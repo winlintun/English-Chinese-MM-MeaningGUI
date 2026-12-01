@@ -65,6 +65,9 @@ class _FakeCursor:
     def fetchall(self):
         return list(self._rows)
 
+    def __iter__(self):
+        return iter(self._rows)
+
     def close(self):
         pass
 
@@ -194,6 +197,13 @@ class TestPgConnectionWrapper(unittest.TestCase):
         row = conn.execute("SELECT id, sound FROM words").fetchone()
         self.assertIsInstance(row[1], bytes)
         self.assertEqual(row[1], b"ID3-fake")
+
+    def test_cursor_is_iterable_and_converts_memoryview(self):
+        # App code iterates `for row in conn.execute(...)` (sqlite3 style).
+        fake = _FakePgConn(rows=[("TOEIC", memoryview(b"ok")), ("TextBook", None)])
+        conn = core_pg.PgConnection(fake)
+        rows = list(conn.execute("SELECT category, sound FROM words"))
+        self.assertEqual(rows, [("TOEIC", b"ok"), ("TextBook", None)])
 
     def test_pg_errors_surface_as_sqlite_error_subclass(self):
         # GUI/web code catches sqlite3.Error everywhere; PostgreSQL failures
