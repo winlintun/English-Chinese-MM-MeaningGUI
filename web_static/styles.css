@@ -1,5 +1,21 @@
 /* VocApp Web — same palettes as the desktop GUI (theme.py).
-   Fonts: Noto Sans Myanmar (bundled) + the platform system font. Nothing else. */
+   Fonts: Noto Sans Myanmar (bundled) + the platform system font. Nothing else.
+
+   Table of contents:
+     1. fonts + theme tokens
+     2. base + body sizes (13 / 15 / 19 — nothing below 13px)
+     3. chrome (topbar, tabs, page)
+     4. cards, buttons, fields
+     5. editor + toolbar (library)
+     6. word rows + dictionary fallback
+     7. quiz flashcard (countdown + answer reveal)
+     8. offline banner
+     9. breakdown modal
+    10. login, toast
+    11. responsive (layout + touch targets)
+*/
+
+/* ---------- 1. fonts + theme tokens ---------- */
 
 @font-face {
   font-family: "Noto Sans Myanmar";
@@ -49,6 +65,8 @@
   --danger-hover: #f4d5d0;
 }
 
+/* ---------- 2. base ---------- */
+
 * { box-sizing: border-box; }
 
 body {
@@ -70,7 +88,7 @@ h2 { font-size: 15px; margin: 0 0 6px; }
 .metric { font-variant-numeric: tabular-nums; color: var(--muted); }
 .mm-muted { font-size: 13px; color: var(--muted); }
 
-/* ---------- chrome ---------- */
+/* ---------- 3. chrome ---------- */
 
 .topbar {
   display: flex;
@@ -100,7 +118,7 @@ h2 { font-size: 15px; margin: 0 0 6px; }
 
 .page { max-width: 980px; margin: 0 auto; padding: 16px 16px 60px; }
 
-/* ---------- cards, buttons, fields ---------- */
+/* ---------- 4. cards, buttons, fields ---------- */
 
 .card {
   background: var(--card);
@@ -155,7 +173,7 @@ input, select {
 input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
 .grow { flex: 1; }
 
-/* ---------- editor ---------- */
+/* ---------- 5. editor + toolbar ---------- */
 
 .editor-grid {
   display: grid;
@@ -166,12 +184,10 @@ input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: -1
 .form-msg { font-size: 13px; margin: 8px 0 0; color: var(--accent-text); }
 .form-msg.error { color: var(--danger-text); }
 
-/* ---------- toolbar ---------- */
-
 .toolbar { display: flex; gap: 8px; margin-bottom: 12px; }
 .toolbar input { flex: 1; }
 
-/* ---------- word rows ---------- */
+/* ---------- 6. word rows + dictionary ---------- */
 
 .list { display: flex; flex-direction: column; gap: 8px; }
 .row {
@@ -198,15 +214,16 @@ input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: -1
   font-family: system-ui, "PingFang TC", "Noto Sans CJK TC", sans-serif;
 }
 .row .chinese-link:hover { color: var(--accent-text); }
-.row .cat {
+.row .cat,
+.quiz-card .cat {
   font-size: 13px;
   color: var(--muted);
   border: 1px solid var(--border);
   border-radius: 999px;
   padding: 2px 10px;
-  justify-self: start;
   white-space: nowrap;
 }
+.row .cat { justify-self: start; }
 .row .actions { display: flex; gap: 6px; }
 .row button { border-radius: 8px; }
 .row .has-no-sound { opacity: .55; }
@@ -219,8 +236,6 @@ input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: -1
   border-radius: 10px;
 }
 
-/* ---------- dictionary fallback ---------- */
-
 .dict-row {
   display: flex;
   align-items: baseline;
@@ -231,22 +246,62 @@ input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: -1
 .dict-row:last-child { border-bottom: 0; }
 .dict-row .hw { font-weight: 700; font-style: italic; min-width: 110px; }
 
-/* ---------- quiz ---------- */
+/* ---------- 7. quiz flashcard ---------- */
 
-.quiz-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
-.quiz-row {
-  display: grid;
-  grid-template-columns: 34px 1.1fr 110px 1.5fr 1fr auto;
-  gap: 10px;
-  align-items: center;
-  background: var(--card);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 10px 12px;
+.quiz-head { display: flex; flex-direction: column; gap: 6px; }
+.quiz-meta { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+.quiz-stats { display: flex; align-items: center; gap: 10px; }
+.quiz-stats select { font-size: 13px; padding: 5px 8px; }
+.quiz-timer {
+  font-size: 19px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--accent-text);
+  min-width: 2ch;
+  text-align: right;
 }
-.quiz-row .num { font-weight: 700; color: var(--muted); font-variant-numeric: tabular-nums; text-align: center; }
+.quiz-timer.low { color: var(--danger-text); }
 
-/* ---------- breakdown modal ---------- */
+.quiz-card { display: flex; flex-direction: column; gap: 14px; }
+.quiz-word { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
+.quiz-word .num {
+  color: var(--muted);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.quiz-word .english { font-size: 19px; font-weight: 700; }
+.quiz-answer {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border-top: 1px dashed var(--border);
+  padding-top: 12px;
+}
+.quiz-answer .mm { font-size: 15px; }
+.quiz-actions { display: flex; gap: 8px; }
+
+#quizSummary .page-title { margin-bottom: 6px; }
+#quizSummary p { margin: 0 0 12px; }
+
+/* ---------- 8. offline banner ---------- */
+
+.offline-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 20px;
+  background: var(--danger);
+  color: var(--danger-text);
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+}
+.offline-banner .btn {
+  background: transparent;
+  color: inherit;
+  border-color: var(--border);
+}
+
+/* ---------- 9. breakdown modal ---------- */
 
 .overlay {
   position: fixed;
@@ -300,7 +355,7 @@ input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: -1
 .gloss-editor { display: flex; gap: 6px; margin-top: 8px; }
 .simplified { color: var(--muted); font-size: 13px; }
 
-/* ---------- login, toast ---------- */
+/* ---------- 10. login, toast ---------- */
 
 .login-wrap { min-height: 100vh; display: flex; align-items: center; justify-content: center; }
 .login-card { width: min(360px, 92vw); display: flex; flex-direction: column; gap: 10px; text-align: center; }
@@ -321,11 +376,11 @@ input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: -1
   max-width: 90vw;
 }
 
-/* ---------- responsive ---------- */
+/* ---------- 11. responsive ---------- */
 
 @media (max-width: 900px) {
   .editor-grid { grid-template-columns: repeat(2, 1fr); }
-  .row { grid-template-columns: 34px 1fr auto; grid-template-rows: auto auto; }
+  .row { grid-template-columns: 34px 1fr auto; }
   .row .num { grid-row: 1 / span 2; }
   .row .english { grid-column: 2; }
   .row .actions { grid-column: 3; grid-row: 1 / span 2; justify-self: end; }
@@ -333,13 +388,6 @@ input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: -1
   .row .myanmar-cell { grid-column: 2 / span 2; grid-row: 3; }
   .row .cat { grid-column: 2; grid-row: 4; justify-self: start; }
   .row { grid-template-rows: auto auto auto auto; }
-  .quiz-row { grid-template-columns: 30px 1fr auto; grid-template-rows: auto auto auto; }
-  .quiz-row .num { grid-row: 1 / span 3; }
-  .quiz-row .q-english { grid-column: 2; }
-  .quiz-row .q-cat { grid-column: 2; }
-  .quiz-row .q-actions { grid-column: 3; grid-row: 1 / span 3; justify-self: end; }
-  .quiz-row .q-myanmar { grid-column: 2; }
-  .quiz-row .q-chinese { grid-column: 2; }
 }
 @media (max-width: 560px) {
   .topbar { flex-wrap: wrap; padding: 10px 14px; }
@@ -348,4 +396,14 @@ input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: -1
   .editor-grid { grid-template-columns: 1fr; }
   .toolbar { flex-wrap: wrap; }
   .toolbar input { flex-basis: 100%; }
+}
+
+/* Touch targets: comfortable 44px controls on phones/tablets, and
+   16px inputs so iOS Safari does not zoom the viewport on focus. */
+@media (pointer: coarse), (max-width: 560px) {
+  .btn { min-height: 44px; }
+  .btn.small { min-height: 44px; min-width: 44px; }
+  .tab { min-height: 44px; }
+  input, select { font-size: 16px; }
+  .offline-banner { padding: 12px 14px; }
 }

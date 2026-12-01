@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>VocApp — စကားလုံး စုစည်းမှု</title>
 <link rel="stylesheet" href="/styles.css">
-<script src="/app.js" defer></script>
+<script type="module" src="/js/app.js"></script>
 </head>
 <body>
 
@@ -30,6 +30,12 @@
     </nav>
     <button id="themeToggle" class="btn soft" type="button">☀ အလင်း</button>
   </header>
+
+  <div id="offlineBanner" class="offline-banner" hidden>
+    <span class="mm">Home server မချိတ်ဆက်နိုင် — ဖတ်ရုံသက်သက် (server ပြန်လာမှ ထည့်/ပြင်/ဖျက် နိုင်မည်)</span>
+    <span class="grow"></span>
+    <button id="btnRetryConnect" class="btn small" type="button">ပြန်စစ်မည်</button>
+  </div>
 
   <main id="viewLibrary" class="page">
     <section class="card editor">
@@ -75,11 +81,45 @@
 
   <main id="viewQuiz" class="page" hidden>
     <section class="card quiz-head">
-      <h2 id="quizSubtitle" class="page-title">သင်၏ စုစည်းမှုမှ ကျပန်း စကားလုံး ၁၀ လုံး</h2>
+      <div class="quiz-meta">
+        <h2 id="quizSubtitle" class="page-title">သင့် စုစည်းမှုမှ ကျပန်း စကားလုံး ၁၀ လုံး</h2>
+        <div class="quiz-stats">
+          <span id="quizProgress" class="metric">— / —</span>
+          <span id="quizTimer" class="quiz-timer" hidden>10</span>
+          <select id="quizTimerSelect" aria-label="အဖြေထွက်ရန် အချိန်">
+            <option value="5">၅ စက္ကန့်</option>
+            <option value="10" selected>၁၀ စက္ကန့်</option>
+            <option value="15">၁၅ စက္ကန့်</option>
+            <option value="0">ပြတ်မျာ မပါ</option>
+          </select>
+        </div>
+      </div>
       <p id="quizStatus" class="muted"></p>
     </section>
-    <section id="quizList" class="list"></section>
-    <button id="btnQuizRefresh" class="btn accent wide" type="button">ပုစ္ဆာအသစ် ယူမည်</button>
+
+    <section id="quizCard" class="card quiz-card" hidden>
+      <div class="quiz-word">
+        <span id="quizNumber" class="num">1</span>
+        <span id="quizEnglish" class="english"></span>
+        <span id="quizCategory" class="cat"></span>
+        <span class="grow"></span>
+        <button id="quizSound" class="btn small sound" type="button" hidden>🔊</button>
+      </div>
+      <div id="quizAnswer" class="quiz-answer" hidden>
+        <p id="quizMyanmar" class="mm"></p>
+        <p id="quizChinese" class="cjk-title"></p>
+      </div>
+      <div class="quiz-actions">
+        <button id="quizReveal" class="btn accent" type="button">အဖြေ ပြမည်</button>
+        <button id="quizNext" class="btn" type="button" hidden>ရှေ့ဆက်မည် →</button>
+      </div>
+    </section>
+
+    <section id="quizSummary" class="card" hidden>
+      <h2 class="page-title">ပြီးပါပြီ 🎉</h2>
+      <p id="quizSummaryText" class="mm"></p>
+      <button id="btnQuizRefresh" class="btn accent wide" type="button">ပုစ္ဆာအသစ် ယူမည်</button>
+    </section>
   </main>
 </div>
 

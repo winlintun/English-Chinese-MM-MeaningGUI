@@ -28,6 +28,10 @@ VocApp is a small desktop vocabulary manager built with Python and PySide6 (Qt).
   can be fixed per character right in the dialog.
 - Web app (`vocapp_web.py` + `web_static/`): the same vocabulary served over
   HTTP for phone/iPad browsers, sharing the one SQLite database with the GUI.
+  The quiz is a flashcard flow with a focus countdown (5/10/15 s or off) —
+  try to recall the meaning before the answer reveals itself. When the
+  home-server PostgreSQL is unreachable, a banner shows and the site turns
+  read-only (browsing, quizzes and sounds keep working).
 
 ## Requirements
 

@@ -10,6 +10,7 @@ Run with:
 import http.cookiejar
 import json
 import os
+import re
 import socket
 import sqlite3
 import tempfile
@@ -610,6 +611,80 @@ class TestWebOfflineFallback(_WebServerMixin, unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(ctype, "audio/mpeg")
         self.assertEqual(payload, b"ID3-fake")
+
+
+class TestFrontendStructure(unittest.TestCase):
+    """Structural invariants of the no-build vanilla frontend (web_static).
+
+    The frontend ships as ES modules with zero build tooling, so wiring
+    mistakes (an id referenced in JS but missing from the HTML) are the
+    main regression risk — asserted here, file-level, no browser needed.
+    """
+
+    WEB_STATIC = os.path.join(os.path.dirname(__file__), "web_static")
+
+    def _read(self, *parts):
+        with open(os.path.join(self.WEB_STATIC, *parts),
+                  encoding="utf-8") as handle:
+            return handle.read()
+
+    def test_frontend_is_split_into_es_modules(self):
+        html = self._read("index.html")
+        self.assertIn('type="module"', html)
+        self.assertIn('src="/js/app.js"', html)
+        for name in ("api.js", "ui.js", "state.js", "editor.js",
+                     "list.js", "quiz.js", "breakdown.js", "app.js"):
+            with self.subTest(module=name):
+                self._read("js", name)
+        self.assertFalse(
+            os.path.exists(os.path.join(self.WEB_STATIC, "app.js")),
+            "the old flat app.js should be gone")
+
+    def test_every_js_referenced_id_exists_in_html(self):
+        html = self._read("index.html")
+        html_ids = set(re.findall(r'id="([^"]+)"', html))
+        js_dir = os.path.join(self.WEB_STATIC, "js")
+        if not os.path.isdir(js_dir):
+            self.fail("web_static/js/ missing — frontend not split into modules")
+        referenced = set()
+        for name in sorted(os.listdir(js_dir)):
+            source = self._read("js", name)
+            referenced |= set(re.findall(r'\$\("([^"]+)"\)', source))
+            referenced |= set(re.findall(r'getElementById\("([^"]+)"\)', source))
+        missing = referenced - html_ids
+        self.assertEqual(
+            missing, set(),
+            "JS references ids that are missing from index.html: %s"
+            % sorted(missing))
+
+    def test_offline_banner_is_wired(self):
+        html = self._read("index.html")
+        self.assertIn('id="offlineBanner"', html)
+        self.assertIn('id="btnRetryConnect"', html)
+        css = self._read("styles.css")
+        self.assertIn(".offline-banner", css)
+
+    def test_quiz_flashcard_and_timer_controls_exist(self):
+        html = self._read("index.html")
+        for marker in ('id="quizProgress"', 'id="quizTimer"',
+                       'id="quizCard"', 'id="quizAnswer"',
+                       'id="quizReveal"', 'id="quizNext"',
+                       'id="quizTimerSelect"', 'id="quizSummary"'):
+            with self.subTest(marker=marker):
+                self.assertIn(marker, html)
+        # Durations: 5 / 10 (default) / 15 / off.
+        self.assertIn('<option value="5"', html)
+        self.assertIn('<option value="15"', html)
+        self.assertIn('<option value="0"', html)
+        quiz_js = self._read("js", "quiz.js")
+        self.assertIn("setInterval", quiz_js)   # the countdown loop
+        self.assertIn("revealAnswer", quiz_js)
+
+    def test_mobile_touch_targets(self):
+        css = self._read("styles.css")
+        self.assertIn("min-height: 44px", css)
+        # iOS zooms the viewport when focusing inputs below 16px.
+        self.assertIn("font-size: 16px", css)
 
 
 if __name__ == "__main__":

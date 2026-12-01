@@ -53,6 +53,20 @@ The server was up but the database had never been created (`FATAL: database "voc
 | Live-server check | reproduced the exact failure against a disposable `postgres:17` with a URL whose DB did not exist → auto-created + pushed 1,609 words with verified counts; idempotency re-run left the existing DB untouched |
 | Suite after the fix | 85 tests OK (incl. the live-PG integration class with `VOCAPP_TEST_PG_URL`) |
 
+## 5. Feature pass (2026-12-01): web frontend — flashcard timer, offline banner, touch targets, ES-module refactor
+
+CEO-approved scope: LAN-only deployment; UI/UX fixes + a web-frontend-only refactor (the desktop GUI keeps its documented single-file layout).
+
+| Check | Result |
+|---|---|
+| TDD discipline | `TestFrontendStructure` written first → RED (13 failures) → implementation → GREEN |
+| Quiz | flashcard flow: one word at a time, focus countdown (5/10/15 s or off, `#quizTimerSelect`), auto-reveal at 0, "ရှေ့ဆက်မည်" advances, progress "3 / 10", summary card at the end; leaving the tab stops the timer |
+| Offline read-only UX | `#offlineBanner` (from `/healthz` `db_read_only` at boot + 503 `detail.code === "offline"` mid-session); save/edit/delete/gloss/mode-toggle blocked with a Burmese notice; reads, quizzes, sounds, breakdowns stay usable; "ပြန်စစ်မည်" re-probes and reloads when back online |
+| Touch targets | 44px buttons/tabs + 16px inputs on `pointer: coarse` / ≤560px (iOS focus-zoom guard) |
+| Refactor | `app.js` (600 lines) → 8 ES modules under `web_static/js/` (state/api/ui/list/editor/quiz/breakdown/app), no build step; styles.css rewritten with a TOC and dead `.quiz-row` rules removed; the list↔editor import cycle is runtime-only (ES live bindings) |
+| Wiring invariants | `TestFrontendStructure` asserts every `$("id")` referenced across the JS modules exists in `index.html` — catches refactor wiring mistakes without a browser |
+| Verification | `node --check` passes on all 8 modules; live uvicorn smoke serves `/`, `/js/*.js`, `/styles.css` with expected markers; full suite **92 tests OK** |
+
 ---
 
 ## 1. What I checked, and how
