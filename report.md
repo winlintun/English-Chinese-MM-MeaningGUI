@@ -41,6 +41,18 @@ read-only fallback UX, tests.
 - Offline fallback opens the local file with `PRAGMA query_only` — no session can modify it, so the server copy and the fallback copy cannot diverge.
 - The startup mirror refresh refuses to overwrite a locally-changed SQLite file (fingerprint marker `vocabulary.db.pg-mirror.sha256`); `migrate_sqlite_to_postgres.py` is the explicit reconcile path (`--dry-run` / default push / `--mirror [--force]`).
 
+## 4. Post-deploy fix (2026-12-01): first real migration hit a missing database
+
+The server was up but the database had never been created (`FATAL: database "vocapp" does not exist`), and the probe mislabelled it "unreachable".
+
+| Check | Result |
+|---|---|
+| `pg_backend_ready()` reason for a missing database | now actionable: names the database + `createdb` command (unit test with a mocked libpq error) |
+| `ensure_database()` | connects to the maintenance DB `postgres` (autocommit — CREATE DATABASE cannot run in a transaction), checks `pg_database`, creates via `psycopg.sql.Identifier` (injection-safe); returns (False, "") when it already exists |
+| `migrate_sqlite_to_postgres.py` | provisions before probing; on success prints "Database was missing — created it for you."; without CREATEDB rights it exits with the manual `sudo -u postgres createdb -O …` command |
+| Live-server check | reproduced the exact failure against a disposable `postgres:17` with a URL whose DB did not exist → auto-created + pushed 1,609 words with verified counts; idempotency re-run left the existing DB untouched |
+| Suite after the fix | 85 tests OK (incl. the live-PG integration class with `VOCAPP_TEST_PG_URL`) |
+
 ---
 
 ## 1. What I checked, and how

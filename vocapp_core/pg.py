@@ -13,22 +13,28 @@ Pieces:
                           (migrations are already applied at version 6)
   * copy engines         — full-sync SQLite -> PostgreSQL (bootstrap and
                           push) and PostgreSQL -> SQLite (fallback mirror)
+  * provisioning         — missing_database_name()/ensure_database() for
+                          the first run against a fresh server
 
 The local SQLite file is never destroyed: it stays the offline fallback
 copy (opened read-only while the server is unreachable).
 """
 import re
 import sqlite3
+import urllib.parse
 
 try:  # optional dependency — the app still runs without it
     import psycopg
+    from psycopg import sql as pg_sql
 except ImportError:  # pragma: no cover - exercised via mocks in tests
     psycopg = None
+    pg_sql = None
 
 __all__ = [
     "DatabaseError", "PgConnection", "translate_sql", "pg_backend_ready",
     "open_pg_connection", "init_postgres_schema", "pg_word_count",
-    "copy_sqlite_to_pg", "copy_pg_to_sqlite",
+    "copy_sqlite_to_pg", "copy_pg_to_sqlite", "ensure_database",
+    "missing_database_name",
 ]
 
 # Fingerprint marker files stay next to the SQLite mirror file (db.py).
@@ -38,6 +44,9 @@ _POSTGRES_SCHEMES = ("postgres://", "postgresql://")
 
 # instr(col, ?) is SQLite; PostgreSQL spells it position(? in col).
 _INSTR_RE = re.compile(r"\binstr\(\s*([A-Za-z_][\w.]*)\s*,\s*\?\s*\)")
+
+# libpq's fatal message when the target database was never created.
+_MISSING_DB_RE = re.compile(r'database "([^"]+)" does not exist')
 
 
 class DatabaseError(sqlite3.Error):
@@ -139,6 +148,13 @@ def is_postgres_url(url):
     return _usable_url(url)
 
 
+def missing_database_name(exc_text):
+    """The database name from libpq's 'database "x" does not exist' fatal,
+    or None when the failure is something else."""
+    match = _MISSING_DB_RE.search(exc_text or "")
+    return match.group(1) if match else None
+
+
 def pg_backend_ready(url, timeout=3):
     """(reachable, reason) — probe the home server without crashing startup."""
     if psycopg is None:
@@ -150,7 +166,50 @@ def pg_backend_ready(url, timeout=3):
             pass
         return True, ""
     except Exception as exc:  # psycopg.Error, OSError, libpq messages…
+        missing = missing_database_name(str(exc))
+        if missing:
+            return False, (
+                'database "%s" does not exist on the server — create it '
+                "first (createdb %s), or run migrate_sqlite_to_postgres.py "
+                "which creates it when your user has CREATEDB rights"
+                % (missing, missing))
         return False, str(exc)
+
+
+def ensure_database(url, timeout=5):
+    """CREATE DATABASE when the server is up but the target is missing.
+
+    Returns (created, note): created is True right after creating the
+    database; (False, "") when it already exists; (False, note) when it
+    could not be created (no CREATEDB right, no access to the maintenance
+    database) — the note then carries the manual fix.
+    """
+    if psycopg is None:
+        return False, "psycopg is not installed"
+    parsed = urllib.parse.urlparse(url)
+    name = urllib.parse.unquote(parsed.path.lstrip("/"))
+    if not name:
+        return False, "no database name in the URL"
+    admin_url = urllib.parse.urlunparse(parsed._replace(path="/postgres"))
+    try:
+        # CREATE DATABASE cannot run inside a transaction — autocommit it.
+        with psycopg.connect(admin_url,
+                             connect_timeout=max(1, int(timeout)),
+                             autocommit=True) as conn:
+            exists = conn.execute(
+                "SELECT 1 FROM pg_database WHERE datname = %s", (name,)
+            ).fetchone()
+            if exists:
+                return False, ""
+            conn.execute(
+                pg_sql.SQL("CREATE DATABASE {}").format(
+                    pg_sql.Identifier(name)))
+            return True, ""
+    except psycopg.Error as exc:
+        return False, (
+            "could not create the database — create it manually, e.g. "
+            "sudo -u postgres createdb -O <your_pg_user> %s (%s)"
+            % (name, exc))
 
 
 def open_pg_connection(url, timeout=10):

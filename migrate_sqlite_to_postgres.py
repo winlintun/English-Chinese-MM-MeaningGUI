@@ -81,9 +81,23 @@ def main():
     if not core_pg.is_postgres_url(url):
         sys.exit("Set --url or VOCAPP_DATABASE_URL to a postgresql://… address")
 
+    # Provision first: when the server is up but the database is missing,
+    # create it (requires CREATEDB rights for this user; otherwise the
+    # note below carries the manual command).
+    created, note = core_pg.ensure_database(url)
+    if created:
+        print("Database was missing — created it for you.")
+    elif note:
+        print("Provisioning skipped: %s" % note)
+
     ok, reason = core_pg.pg_backend_ready(url)
     if not ok:
-        sys.exit("PostgreSQL unreachable: %s" % reason)
+        sys.exit(
+            "PostgreSQL not ready: %s\n\n"
+            "Create the database manually and re-run, e.g.:\n"
+            "    sudo -u postgres createdb -O <your_pg_user> <dbname>\n"
+            "or, when your user has CREATEDB rights:\n"
+            "    createdb -h 127.0.0.1 -U <your_pg_user> <dbname>" % reason)
 
     db_path = core_db.current_db_file()
     print("Local file : %s" % db_path)

@@ -141,6 +141,39 @@ class TestPgSQLTranslation(unittest.TestCase):
             "SELECT id FROM w WHERE english LIKE '%%50%%%%'")
 
 
+class TestBackendProvisioning(unittest.TestCase):
+    """The server is up but the database is missing (first real run hit this)."""
+
+    def test_missing_database_name_is_parsed(self):
+        message = ('connection to server at "127.0.0.1", port 5432 failed: '
+                   'FATAL:  database "vocapp" does not exist')
+        self.assertEqual(core_pg.missing_database_name(message), "vocapp")
+        self.assertIsNone(core_pg.missing_database_name("connection refused"))
+        self.assertIsNone(core_pg.missing_database_name(None))
+
+    def test_probe_reason_is_actionable_for_missing_database(self):
+        error = core_pg.psycopg.OperationalError(
+            'connection to server at "127.0.0.1", port 5432 failed: '
+            'FATAL:  database "vocapp" does not exist')
+        with mock.patch.object(core_pg.psycopg, "connect", side_effect=error):
+            ok, reason = core_pg.pg_backend_ready(
+                "postgresql://vocapp:vocapp@127.0.0.1:5432/vocapp")
+        self.assertFalse(ok)
+        # The reason must say what to do, not just dump libpq internals.
+        self.assertIn('database "vocapp" does not exist', reason)
+        self.assertIn("createdb vocapp", reason)
+
+    def test_ensure_database_without_name_or_driver(self):
+        self.assertEqual(
+            core_pg.ensure_database("postgresql://user:pw@127.0.0.1:5432/"),
+            (False, "no database name in the URL"))
+        with mock.patch.object(core_pg, "psycopg", None):
+            self.assertEqual(
+                core_pg.ensure_database(
+                    "postgresql://user:pw@127.0.0.1:5432/vocapp"),
+                (False, "psycopg is not installed"))
+
+
 class TestPgConnectionWrapper(unittest.TestCase):
     """The wrapper makes psycopg look like the app's SQLite connections."""
 
@@ -458,6 +491,23 @@ class TestPostgresIntegration(_TempDbMixin, unittest.TestCase):
         with psycopg.connect(self._base + "/postgres", autocommit=True) as conn:
             conn.execute("DROP DATABASE IF EXISTS vocapp_test")
             conn.execute("CREATE DATABASE vocapp_test")
+
+    def test_ensure_database_creates_missing_database(self):
+        url = "%s/ensure_test_db" % self._base
+        import psycopg
+        with psycopg.connect(self._base + "/postgres", autocommit=True) as conn:
+            conn.execute("DROP DATABASE IF EXISTS ensure_test_db")
+        created, note = core_pg.ensure_database(url)
+        self.assertTrue(created)
+        self.assertEqual(note, "")
+        ok, reason = core_pg.pg_backend_ready(url)
+        self.assertTrue(ok)
+        # Idempotent: an existing database is left alone.
+        created, note = core_pg.ensure_database(url)
+        self.assertFalse(created)
+        self.assertEqual(note, "")
+        with psycopg.connect(self._base + "/postgres", autocommit=True) as conn:
+            conn.execute("DROP DATABASE IF EXISTS ensure_test_db")
 
     def test_bootstrap_copy_crud_and_mirror_roundtrip(self):
         self._fresh_pg_db()

@@ -157,7 +157,10 @@ pronunciation audio fetched on first play and stored in the DB.
 Set `VOCAPP_DATABASE_URL` (GUI and web app both honour it) to store the vocabulary on your home server instead, e.g.:
 
 ```bash
-# 1. one-time copy of the existing data (uses the repo venv)
+# 1. one-time copy of the existing data (uses the repo venv).
+#    A missing database is created automatically when your PG user has
+#    CREATEDB rights; otherwise the printed command creates it manually:
+#    sudo -u postgres createdb -O <your_pg_user> vocapp
 .env/bin/python migrate_sqlite_to_postgres.py --url 'postgresql://user:password@192.168.1.20:5432/vocapp'
 
 # 2. point the app at the server
