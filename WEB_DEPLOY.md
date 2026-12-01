@@ -67,6 +67,7 @@ nano deploy.env
 | `VOCAPP_WEB_PASSWORD` | Web login စကားဝှက် (**LAN တစ်ခုထဲ သုံးမည်မဟုတ်လျှင် မဖြစ်မနေ ထည့်ပါ**) |
 | `VOCAPP_HOST_DATA_DIR` | `vocabulary.db` ရှိတဲ့ folder လမ်းကြောင်း (ဥပမာ `/home/youruser/VocApp`) |
 | `VOCAPP_UID` / `VOCAPP_GID` | ဆာဗာပေါ်မှာ `id -u` / `id -g` ရိုက်ပြီး ထည့်ပါ — DB file ပိုင်ရှင်နဲ့ တူရမည် (GUI နှင့် container နှစ်ခုလုံး ရေးနိုင်ရန်) |
+| `VOCAPP_DATABASE_URL` | Home server PostgreSQL **primary** (optional) — ဥပမာ `postgresql://user:pass@192.168.1.20:5432/vocapp`။ ⚠️ **server ရဲ့ LAN IP ကိုသုံးပါ** — `127.0.0.1` မဟုတ် (container ထဲက localhost က container ကိုယ်တိုင်ကို ညွှန်သည်)။ အလွတ်ထားရင် ရိုးရိုး SQLite အတိုင်း။ ထည့်ပြီးလျှင် `vocabulary.db` က offline fallback copy (server ပျက်ရင် ဖတ်ရုံ) အဖြစ် အလိုအလျောက် ပြောင်းသွားမည် |
 | `VOCAPP_PORT` | LAN port (default `8000`) |
 | `CF_TUNNEL_TOKEN` | Cloudflare tunnel token (အဆင့် ၅ တွင်) — အပြင်ကနေ မဝင်ရသေးလျှင် ချန်ထားပါ |
 
@@ -103,7 +104,7 @@ Router port ဖွင့်စရာမလို — browser ကနေ URL ပ�
 3. ထို token ကို `deploy.env` ရဲ့ `CF_TUNNEL_TOKEN=` ထဲ paste → save
 4. Tunnel settings → **Public Hostname** ထည့်:
    - Subdomain: `vocapp` (သင့် domain ရွေး — ဥပမာ `vocapp.yourname.com`)
-   - Service: `http://web:8000`  ← compose network ထဲက service နာမည်
+   - Service URL: `http://web:8000`  ← compose network ထဲက service နာမည်
 5. ပြန် start:
 
 ```bash
@@ -138,6 +139,9 @@ docker compose --env-file deploy.env up -d --build
 
 | ပြဿနာ | ဖြေရှင်းနည်း |
 |---|---|
+| `required variable VOCAPP_HOST_DATA_DIR is missing a value` | `deploy.env` မဖန်တီးရသေး (သို့) `--env-file deploy.env` မပါဘဲ run ထားသည် — အဆင့် ၃ ပြီးမှ `docker compose --env-file deploy.env up -d --build` |
+| `The "VOCAPP_WEB_PASSWORD" variable is not set` | အထက်နဲ့အတူပဲ — `--env-file deploy.env` ပါမှ password ရောက်မည် (မပါရင် open access ဖြစ်နိုင်လို့ သတိ) |
+| Web ပေါ်မှာ ထည့်/ပြင် မရ — 503 offline | `VOCAPP_DATABASE_URL` ထည့်ထားပြီး PG မချိတ်ရ — `docker compose --env-file deploy.env logs web` မှာ အကြောင်းရင်း (LAN IP မှားနေလား / PG listen_addresses / pg_hba.conf စစ်ပါ) |
 | မဖွင့်ရပါ (LAN) | `docker compose --env-file deploy.env logs web` ကြည့် — port တခြား software နဲ့ တိုက်နေလားစစ် (`VOCAPP_PORT` ပြောင်း) |
 | Tunnel မချိတ်ပါ | `logs cloudflared` — token မှားနေလား / Public Hostname service က `http://web:8000` ဖြစ်မြဲလားစစ် |
 | GUI မှာ DB lock ဖြစ် | SQLite WAL mode ကိုင်းတာများရန်ပြော — ခဏ GUI ပိတ်ပြီး ပြန်ဖွင့်ပါ |
