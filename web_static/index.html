@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="my" data-theme="black">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VocApp — စကားလုံး စုစည်းမှု</title>
+<link rel="stylesheet" href="/styles.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+
+<section id="loginView" class="login-wrap" hidden>
+  <form id="loginCard" class="card login-card">
+    <h1 class="brand">VocApp</h1>
+    <p class="muted">ဆာဗာသို့ ဝင်ရန် စကားဝှက် ရိုက်ပါ</p>
+    <input id="loginPassword" type="password" placeholder="စကားဝှက်"
+           autocomplete="current-password" autofocus>
+    <button class="btn accent wide" type="submit">ဝင်မည်</button>
+    <p id="loginError" class="form-msg" hidden></p>
+  </form>
+</section>
+
+<div id="appView" hidden>
+  <header class="topbar">
+    <h1 class="brand">VocApp</h1>
+    <span id="wordCount" class="metric">စကားလုံး 0 လုံး</span>
+    <nav class="tabs" aria-label="views">
+      <button id="tabLibrary" class="tab active" type="button">စုစည်းမှု</button>
+      <button id="tabQuiz" class="tab" type="button">ပုစ္ဆာ</button>
+    </nav>
+    <button id="themeToggle" class="btn soft" type="button">☀ အလင်း</button>
+  </header>
+
+  <main id="viewLibrary" class="page">
+    <section class="card editor">
+      <div class="editor-grid">
+        <label class="field">အင်္ဂလိပ်
+          <input id="fEnglish" autocomplete="off" spellcheck="false">
+        </label>
+        <label class="field">မြန်မာ
+          <input id="fMyanmar" class="mm" autocomplete="off" spellcheck="false">
+        </label>
+        <label class="field">တရုတ် (ရွေးချယ်)
+          <input id="fChinese" autocomplete="off" spellcheck="false">
+        </label>
+        <label class="field">အမျိုးအစား
+          <select id="fCategory"></select>
+        </label>
+      </div>
+      <div class="editor-actions">
+        <button id="btnLookup" class="btn soft" type="button">အလိုအလျောက် ရှာ</button>
+        <span class="grow"></span>
+        <button id="btnCancelEdit" class="btn soft" type="button" hidden>ပြင်ဆင်မှု ပယ်ဖျက်</button>
+        <button id="btnSave" class="btn accent" type="button">သိမ်းဆည်းမည်</button>
+      </div>
+      <p id="editorHint" class="form-msg" hidden></p>
+    </section>
+
+    <section class="toolbar">
+      <input id="searchBox" placeholder="စာလုံးရှာဖွေရန်…" autocomplete="off">
+      <select id="filterCategory">
+        <option value="">အမျိုးအစား အားလုံး</option>
+      </select>
+      <button id="btnReset" class="btn soft" type="button">ရှင်းမည်</button>
+    </section>
+
+    <section id="dictSection" class="card dict" hidden>
+      <h2 class="card-title">အဘိဓာန် ရလဒ် — သင်၏ စုစည်းမှုတွင် မရှိ</h2>
+      <div id="dictRows"></div>
+    </section>
+
+    <section id="wordList" class="list" aria-live="polite"></section>
+    <button id="btnLoadMore" class="btn soft wide" type="button" hidden>ထပ်ပြမည်</button>
+  </main>
+
+  <main id="viewQuiz" class="page" hidden>
+    <section class="card quiz-head">
+      <h2 id="quizSubtitle" class="page-title">သင်၏ စုစည်းမှုမှ ကျပန်း စကားလုံး ၁၀ လုံး</h2>
+      <p id="quizStatus" class="muted"></p>
+    </section>
+    <section id="quizList" class="list"></section>
+    <button id="btnQuizRefresh" class="btn accent wide" type="button">ပုစ္ဆာအသစ် ယူမည်</button>
+  </main>
+</div>
+
+<div id="modalOverlay" class="overlay" hidden>
+  <div class="modal card" role="dialog" aria-modal="true" aria-label="စာလုံးလိုက် အဓိပ္ပာယ်">
+    <header class="modal-head">
+      <div class="modal-head-main">
+        <h2 id="bdTitle" class="cjk-title"></h2>
+        <p id="bdWordMeaning" class="mm muted"></p>
+        <label class="mode-toggle">
+          <input id="bdWholeToggle" type="checkbox">
+          တစ်လုံးတည်း ပြမည် (မခွဲဘဲ)
+        </label>
+      </div>
+      <button id="bdClose" class="btn soft" type="button">ပိတ်</button>
+    </header>
+    <div id="bdCards" class="bd-cards"></div>
+  </div>
+</div>
+
+<audio id="player" preload="none"></audio>
+<div id="toast" class="toast" hidden></div>
+</body>
+</html>

@@ -1,0 +1,351 @@
+/* VocApp Web — same palettes as the desktop GUI (theme.py).
+   Fonts: Noto Sans Myanmar (bundled) + the platform system font. Nothing else. */
+
+@font-face {
+  font-family: "Noto Sans Myanmar";
+  src: url("/fonts/Noto_Sans_Myanmar/static/NotoSansMyanmar-Regular.ttf");
+  font-weight: 400;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Noto Sans Myanmar";
+  src: url("/fonts/Noto_Sans_Myanmar/static/NotoSansMyanmar-Bold.ttf");
+  font-weight: 700;
+  font-display: swap;
+}
+
+:root {
+  --bg: #0b0b0c;
+  --card: #151517;
+  --border: #2a2c30;
+  --stripe: #1a1b1e;
+  --text: #e6e8ea;
+  --muted: #9aa3ab;
+  --soft: #232529;
+  --soft-hover: #2e3136;
+  --accent: #2a9d8f;
+  --accent-hover: #34b8a7;
+  --accent-text: #6fd8cb;
+  --on-accent: #04110f;
+  --danger: #3a1c18;
+  --danger-text: #ff9d8c;
+  --danger-hover: #4a2320;
+}
+[data-theme="light"] {
+  --bg: #f3f6fa;
+  --card: #ffffff;
+  --border: #d7e0e8;
+  --stripe: #f7fafc;
+  --text: #22313f;
+  --muted: #64798e;
+  --soft: #e8eef3;
+  --soft-hover: #d6e1e9;
+  --accent: #2a9d8f;
+  --accent-hover: #0b5f59;
+  --accent-text: #0b5f59;
+  --on-accent: #ffffff;
+  --danger: #fbe9e7;
+  --danger-text: #a33a2b;
+  --danger-hover: #f4d5d0;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 15px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Myanmar script uses the bundled Noto font; CJK rides the platform font. */
+.mm, .my-text { font-family: "Noto Sans Myanmar", system-ui, sans-serif; }
+.cjk-title { font-family: system-ui, "PingFang TC", "Noto Sans CJK TC", sans-serif; }
+
+/* Body sizes: 13 (meta) / 15 (body) / 19 (titles) — three, nothing below 13px. */
+h1 { font-size: 19px; margin: 0; }
+h2 { font-size: 15px; margin: 0 0 6px; }
+.muted { color: var(--muted); }
+.metric { font-variant-numeric: tabular-nums; color: var(--muted); }
+.mm-muted { font-size: 13px; color: var(--muted); }
+
+/* ---------- chrome ---------- */
+
+.topbar {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 14px 20px;
+  background: var(--card);
+  border-bottom: 1px solid var(--border);
+  position: sticky;
+  top: 0;
+  z-index: 5;
+}
+.brand { color: var(--accent-text); font-weight: 700; }
+.tabs { display: flex; gap: 4px; margin-left: auto; }
+.tab {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 13px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.tab.active { background: var(--soft); color: var(--text); }
+.tab:hover { background: var(--soft-hover); }
+
+.page { max-width: 980px; margin: 0 auto; padding: 16px 16px 60px; }
+
+/* ---------- cards, buttons, fields ---------- */
+
+.card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 16px;
+  margin-bottom: 14px;
+}
+.card-title { margin-bottom: 10px; }
+.page-title { font-size: 15px; font-weight: 700; }
+
+.btn {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 9px 14px;
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+  background: var(--soft);
+  color: var(--text);
+  transition: background-color .15s, border-color .15s;
+}
+.btn:hover { background: var(--soft-hover); }
+.btn.accent {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+  font-weight: 700;
+}
+.btn.accent:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+.btn.danger {
+  background: var(--danger);
+  color: var(--danger-text);
+  border-color: transparent;
+}
+.btn.danger:hover { background: var(--danger-hover); }
+.btn.wide { display: block; width: 100%; }
+.btn.small { padding: 5px 10px; }
+.btn:disabled { opacity: .45; cursor: default; }
+
+.field { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); }
+input, select {
+  font: inherit;
+  font-size: 15px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  color: var(--text);
+  border-radius: 8px;
+  padding: 9px 10px;
+  min-width: 0;
+}
+input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+.grow { flex: 1; }
+
+/* ---------- editor ---------- */
+
+.editor-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 12px;
+}
+.editor-actions { display: flex; align-items: center; gap: 8px; margin-top: 12px; }
+.form-msg { font-size: 13px; margin: 8px 0 0; color: var(--accent-text); }
+.form-msg.error { color: var(--danger-text); }
+
+/* ---------- toolbar ---------- */
+
+.toolbar { display: flex; gap: 8px; margin-bottom: 12px; }
+.toolbar input { flex: 1; }
+
+/* ---------- word rows ---------- */
+
+.list { display: flex; flex-direction: column; gap: 8px; }
+.row {
+  display: grid;
+  grid-template-columns: 34px 1.15fr 1fr 110px 1.4fr auto;
+  gap: 10px;
+  align-items: center;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+.row:nth-child(even) { background: var(--stripe); }
+.row .num { color: var(--muted); font-variant-numeric: tabular-nums; font-size: 13px; text-align: center; }
+.row .english { font-weight: 700; }
+.row .chinese-link {
+  background: none;
+  border: none;
+  padding: 0;
+  font: inherit;
+  color: var(--text);
+  cursor: pointer;
+  text-align: left;
+  font-family: system-ui, "PingFang TC", "Noto Sans CJK TC", sans-serif;
+}
+.row .chinese-link:hover { color: var(--accent-text); }
+.row .cat {
+  font-size: 13px;
+  color: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 2px 10px;
+  justify-self: start;
+  white-space: nowrap;
+}
+.row .actions { display: flex; gap: 6px; }
+.row button { border-radius: 8px; }
+.row .has-no-sound { opacity: .55; }
+.empty-note {
+  color: var(--muted);
+  text-align: center;
+  padding: 28px 10px;
+  background: var(--card);
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+}
+
+/* ---------- dictionary fallback ---------- */
+
+.dict-row {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border);
+}
+.dict-row:last-child { border-bottom: 0; }
+.dict-row .hw { font-weight: 700; font-style: italic; min-width: 110px; }
+
+/* ---------- quiz ---------- */
+
+.quiz-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+.quiz-row {
+  display: grid;
+  grid-template-columns: 34px 1.1fr 110px 1.5fr 1fr auto;
+  gap: 10px;
+  align-items: center;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+.quiz-row .num { font-weight: 700; color: var(--muted); font-variant-numeric: tabular-nums; text-align: center; }
+
+/* ---------- breakdown modal ---------- */
+
+.overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, .55);
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 24px 12px;
+  overflow-y: auto;
+  z-index: 20;
+}
+.modal { width: min(720px, 100%); margin: auto; }
+.modal-head { display: flex; justify-content: space-between; gap: 12px; align-items: flex-start; }
+.cjk-title { font-size: 19px; margin-bottom: 4px; }
+.mode-toggle { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); margin-top: 8px; }
+.bd-cards { display: flex; flex-direction: column; gap: 10px; margin-top: 14px; }
+.entry-label {
+  font-family: system-ui, "PingFang TC", "Noto Sans CJK TC", sans-serif;
+  color: var(--accent-text);
+  margin: 6px 0 -2px;
+}
+.char-card {
+  display: grid;
+  grid-template-columns: 74px 1fr;
+  gap: 10px;
+  background: var(--stripe);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px;
+}
+.char-card .hanzi {
+  font-family: system-ui, "PingFang TC", "Noto Sans CJK TC", sans-serif;
+  font-size: 19px;
+  font-weight: 700;
+  align-self: center;
+  text-align: center;
+}
+.char-card .pinyin { color: var(--muted); font-size: 13px; }
+.char-card .gloss { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; }
+.char-card .english-gloss { color: var(--muted); font-size: 13px; }
+.char-card .note { color: var(--muted); font-size: 13px; }
+.chip {
+  font-size: 13px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 1px 9px;
+  color: var(--muted);
+}
+.chip.curated { color: var(--accent-text); border-color: var(--accent); }
+.gloss-editor { display: flex; gap: 6px; margin-top: 8px; }
+.simplified { color: var(--muted); font-size: 13px; }
+
+/* ---------- login, toast ---------- */
+
+.login-wrap { min-height: 100vh; display: flex; align-items: center; justify-content: center; }
+.login-card { width: min(360px, 92vw); display: flex; flex-direction: column; gap: 10px; text-align: center; }
+.login-card input { text-align: center; }
+
+.toast {
+  position: fixed;
+  left: 50%;
+  bottom: 26px;
+  transform: translateX(-50%);
+  background: var(--soft);
+  border: 1px solid var(--border);
+  color: var(--text);
+  border-radius: 10px;
+  padding: 10px 18px;
+  font-size: 13px;
+  z-index: 30;
+  max-width: 90vw;
+}
+
+/* ---------- responsive ---------- */
+
+@media (max-width: 900px) {
+  .editor-grid { grid-template-columns: repeat(2, 1fr); }
+  .row { grid-template-columns: 34px 1fr auto; grid-template-rows: auto auto; }
+  .row .num { grid-row: 1 / span 2; }
+  .row .english { grid-column: 2; }
+  .row .actions { grid-column: 3; grid-row: 1 / span 2; justify-self: end; }
+  .row .chinese-cell { grid-column: 2 / span 2; grid-row: 2; }
+  .row .myanmar-cell { grid-column: 2 / span 2; grid-row: 3; }
+  .row .cat { grid-column: 2; grid-row: 4; justify-self: start; }
+  .row { grid-template-rows: auto auto auto auto; }
+  .quiz-row { grid-template-columns: 30px 1fr auto; grid-template-rows: auto auto auto; }
+  .quiz-row .num { grid-row: 1 / span 3; }
+  .quiz-row .q-english { grid-column: 2; }
+  .quiz-row .q-cat { grid-column: 2; }
+  .quiz-row .q-actions { grid-column: 3; grid-row: 1 / span 3; justify-self: end; }
+  .quiz-row .q-myanmar { grid-column: 2; }
+  .quiz-row .q-chinese { grid-column: 2; }
+}
+@media (max-width: 560px) {
+  .topbar { flex-wrap: wrap; padding: 10px 14px; }
+  .tabs { margin-left: 0; order: 4; width: 100%; }
+  .metric { margin-left: auto; }
+  .editor-grid { grid-template-columns: 1fr; }
+  .toolbar { flex-wrap: wrap; }
+  .toolbar input { flex-basis: 100%; }
+}

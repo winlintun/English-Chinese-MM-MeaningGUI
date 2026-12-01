@@ -9,9 +9,9 @@ source .env/bin/activate        # venv is a folder named .env (NOT .venv)
 python vocapp.py                # desktop app
 ```
 
-- Run the automated test suite (`test_vocapp.py`, stdlib `unittest`):
+- Run the automated test suite (`test_vocapp.py` + `test_vocapp_web.py`, stdlib `unittest`):
   `QT_QPA_PLATFORM=offscreen .env/bin/python -m unittest discover -v`
-- Also verify syntax and lint: `python3 -m py_compile vocapp.py` and `pyflakes vocapp.py test_vocapp.py` (keep clean; see `report.md`).
+- Also verify syntax and lint: `python3 -m py_compile vocapp.py vocapp_web.py` and `pyflakes vocapp.py test_vocapp.py vocapp_web.py test_vocapp_web.py` (keep clean; see `report.md`).
 - Linux desktop entry: `./install-desktop.sh` installs a menu entry + icon that
   launches `vocapp.py` through the repo's `.env` virtualenv, so source changes
   need no rebuild (only re-install the entry if the repo moves). Remove it with
@@ -50,3 +50,42 @@ python vocapp.py                # desktop app
 ## Spec docs
 
 `feature.md` / `feature-do.md` are the product specs for the character-breakdown feature; `report.md` / `report-font.md` record past fix passes.
+
+## Web app (vocapp_web.py + web_static/)
+
+- `vocapp_web.py` is a FastAPI backend sharing the GUI's SQLite DB; **it must import only `vocapp_core`, never `vocapp`/PySide6** (keeps the Docker image slim and the desktop deps optional).
+- Env vars: `VOCAPP_WEB_PASSWORD` (login; empty = open access, LAN only), `VOCAPP_DATA_DIR` (DB location, same as GUI), `VOCAPP_WEB_SKIP_INIT_DB` (tests only). Session auth is an HMAC-signed cookie — no storage, restart-safe, invalidated by a password change.
+- Endpoint semantics intentionally mirror the GUI (search `search_clauses`, CRUD normalization + Zawgyi rejection, random-10 quiz, breakdown view/toggle/gloss curation with curated/tombstone rules, `ornagai.db` dictionary fallback, on-play audio fetch stored in the DB). Change behaviour in `vocapp.py` and `vocapp_web.py` together.
+- Web tests (`test_vocapp_web.py`) boot one uvicorn server per test class and redirect the DB via the same `vocapp` module-attribute overrides as `test_vocapp.py` (`_TempDbMixin`). Never point them at the real `vocabulary.db`.
+- Deployment: Docker (`Dockerfile`, `requirements-web.txt`) + `docker-compose.yml` with `deploy.env` (**not `.env` — that folder is the Python venv**). The container mounts the repo/data dir so GUI and web share `vocabulary.db`; run it as the DB owner's UID. External access: Cloudflare Tunnel (`WEB_DEPLOY.md` has the Burmese step-by-step; router port forwarding is NOT used).
+
+<!-- WORKFORCE-MANAGED-START -->
+# English-Chinese-MM-MeaningGUI — Agent Instructions (AGENTS)
+
+> Auto-generated from project goals and Workforce Reference Docs (`1.Personal-Agent-Documents.md, 2.The-Personal-AI-Workforce-Company.md, 3.Best-Practices-for-Managing-the-User-AI.md`).
+
+## 1. Project Goal & Scope (Ref Doc 1 — Project Charter)
+- **Project:** `English-Chinese-MM-MeaningGUI`
+- **Goal:** VocApp — VocApp is a small desktop vocabulary manager built with Python and PySide6 (Qt). It is designed for English, Chinese, and Myanmar vocabulary and stores words in a local SQLite database.
+- **Detected Stack:** python, gui, sql
+- **Lifecycle:** `Start → Plan → Do & Test → Monitor → Close`
+
+## 2. User Language & Communication Profile (Mandatory)
+- **Primary Language:** Burmese (မြန်မာစာ) — ရိုးရှင်းနားလည်လွယ်အောင် ရှင်းပြရမည်။
+- **Academic / CS Terms:** Pair with Traditional Chinese (`繁體中文`, TOCFL B1), e.g. Algorithm (`演算法`), Matrix (`矩陣`), Vector Database (`向量資料庫`).
+- **English Level:** Basic — Coding/Tech keywords များကို မြန်မာလို အမြဲတွဲရှင်းပြရမည်။
+
+## 3. 4-Tier AI Workforce Hierarchy & Harness Rules (Ref Doc 2 & 3)
+- **Gatekeeper:** Never execute major changes without CEO approval; invalidate on directive tamper.
+- **Circuit Breaker:** Max 2 retries per step with corrective feedback; escalate to CEO if still blocked.
+- **Protected Data Guard:** NEVER delete, truncate, or overwrite `data/**`, `backups/**`, `migrations/**`, `*.db`, `*.sqlite*`, `*.sql`, `.env*`.
+- **Persistent Memory CLI:**
+  - Read: `python3 main.py --memory-read "<query>"` --workspace "/home/winlintun/Desktop/English-Chinese-MM-MeaningGUI"
+  - Save (CEO approved): `python3 main.py --memory-write "<topic>" "<summary>" --approve` --workspace "/home/winlintun/Desktop/English-Chinese-MM-MeaningGUI"
+
+## 4. Autonomous Goal Completion & Mandatory Testing (目標導向自動完成與強制測試)
+- **Complete End-to-End Delivery:** Once CEO approves the goal/plan, autonomously build all required files, modules, and features to fulfill the user's goal completely — never stop at half-finished stubs or unimplemented `TODO` placeholders.
+- **Mandatory Automated Testing (`強制自動化測試`):** Before reporting completion, write and run automated tests (unit/integration/smoke tests) verifying every core requirement of the user's goal.
+- **Verify & Self-Fix Loop:** If any test, lint, or runtime check fails, inspect the error, fix the root cause, and re-run tests until 100% green (up to Circuit Breaker limit; escalate to CEO only if truly blocked).
+- **Definition of Done (`完成定義`):** A task is ONLY complete when (1) the user's goal works end-to-end, (2) all tests pass with verifiable output, and (3) docs/configs are updated cleanly.
+<!-- WORKFORCE-MANAGED-END -->

@@ -1,0 +1,36 @@
+# VocApp Web — home server deployment (Docker + optional Cloudflare Tunnel).
+#
+#   1. cp deploy.env.example deploy.env   (then edit the values)
+#   2. docker compose --env-file deploy.env up -d --build
+#
+# NOTE: the repo's `.env` folder is the Python venv, so compose uses an
+# explicit --env-file (deploy.env) instead of the default .env name.
+
+services:
+  web:
+    build: .
+    container_name: vocapp-web
+    restart: unless-stopped
+    # Run as the same UID that owns vocabulary.db on the host, so the
+    # container and the desktop GUI can both write the same SQLite file.
+    user: "${VOCAPP_UID:-1000}:${VOCAPP_GID:-1000}"
+    environment:
+      - VOCAPP_WEB_PASSWORD=${VOCAPP_WEB_PASSWORD}
+      - VOCAPP_DATA_DIR=/data
+    ports:
+      - "${VOCAPP_PORT:-8000}:8000"
+    volumes:
+      # Mount the repo clone (where vocabulary.db lives) — GUI + web share it.
+      - ${VOCAPP_HOST_DATA_DIR:?set in deploy.env}:/data
+
+  # Optional: Cloudflare Tunnel for secure access from outside the home LAN.
+  # Create a remotely-managed tunnel in the Cloudflare Zero Trust dashboard,
+  # copy the token into deploy.env, and point the tunnel's public hostname
+  # at http://web:8000 (service name inside this compose network).
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: vocapp-tunnel
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      - TUNNEL_TOKEN=${CF_TUNNEL_TOKEN:-}

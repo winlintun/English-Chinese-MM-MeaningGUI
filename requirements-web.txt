@@ -1,0 +1,6 @@
+# VocApp web backend dependencies (slim — no PySide6, the desktop GUI is not needed).
+# The desktop app keeps using requirements.txt; this file builds the Docker image.
+fastapi==0.165.0
+uvicorn[standard]==0.55.0
+pypinyin==0.55.0
+opencc-python-reimplemented==0.1.7

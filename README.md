@@ -26,6 +26,8 @@ VocApp is a small desktop vocabulary manager built with Python and PySide6 (Qt).
   (transliterations, erhua like 藏貓兒) are kept whole; the dialog's
   "Show as one word" toggle remembers that choice per word. Myanmar meanings
   can be fixed per character right in the dialog.
+- Web app (`vocapp_web.py` + `web_static/`): the same vocabulary served over
+  HTTP for phone/iPad browsers, sharing the one SQLite database with the GUI.
 
 ## Requirements
 
@@ -121,6 +123,31 @@ already present (same English + category) are skipped; if such a row has an
 empty Myanmar gloss, it is filled. The import is safe to re-run, and each CSV
 category becomes a category in the GUI's filter.
 
+## Web App (home server, phone, iPad)
+
+`vocapp_web.py` is a FastAPI backend (plus the `web_static/` page) that serves
+the **same `vocabulary.db`** as the desktop GUI, so both frontends stay in
+sync. It imports only `vocapp_core` — never PySide6 — which keeps the Docker
+image slim.
+
+```bash
+# Development (LAN only, no login):
+VOCAPP_WEB_PASSWORD=something .env/bin/uvicorn vocapp_web:app --host 0.0.0.0 --port 8000
+```
+
+Home-server deployment (Docker + optional Cloudflare Tunnel for access from
+other networks — no router port forwarding, HTTPS included):
+see **WEB_DEPLOY.md** for the step-by-step Burmese guide. Key files:
+`Dockerfile`, `docker-compose.yml`, `deploy.env.example` (the compose env
+file is `deploy.env` — `.env` is the Python venv folder!).
+
+Endpoints mirror the GUI exactly: word list/search (same `search_clauses`
+matching, including per-character Myanmar glosses), CRUD with Traditional +
+pinyin normalization and Zawgyi rejection, random-10 quiz, Chinese character
+breakdown (view + whole/auto toggle + per-character gloss curation with the
+same curated/tombstone semantics), dictionary fallback (`ornagai.db`), and
+pronunciation audio fetched on first play and stored in the DB.
+
 ## Database Location
 
 `vocabulary.db` lives next to `vocapp.py` (or next to the executable in a PyInstaller build). It is created automatically on first start, so there is nothing to configure. This project commits the database to Git on purpose — it holds your curated vocabulary; commit a checkpointed copy (quit the app first so `-wal` transactions are folded in).
@@ -212,12 +239,18 @@ Myanmar glosses are original content of this project.
 
 ```text
 vocapp.py                     Main PySide6 application
+vocapp_web.py                 FastAPI web backend (shares vocabulary.db)
+web_static/                   Web frontend (index.html / app.js / styles.css)
+test_vocapp_web.py            Web backend tests (boots uvicorn in-process)
 build_chinese_breakdown.py    Generator for the per-character data
 import_vocab_by_category.py   Importer for data/vocab_by_category.csv
 install-desktop.sh            Linux applications-menu entry (install/uninstall)
+Dockerfile / docker-compose.yml / deploy.env.example   Server deployment
+WEB_DEPLOY.md                 Burmese deployment guide (Docker + Cloudflare)
 data/hanzi_myanmar.csv        Curated Myanmar glosses per character
 data/vocab_by_category.csv    Categorized vocabulary source data
-requirements.txt              Python package requirements
+requirements.txt              Python package requirements (desktop + web dev)
+requirements-web.txt          Slim deps for the web Docker image (no PySide6)
 assets/icon.png               Application icon
 fonts/                        Optional Myanmar font files
 vocabulary.db                 Local database created at runtime

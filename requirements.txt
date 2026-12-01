@@ -4,3 +4,7 @@ PySide6==6.12.0
 openpyxl==3.1.5
 pypinyin==0.55.0
 opencc-python-reimplemented==0.1.7
+# Web backend (vocapp_web.py). The Docker image installs the slimmer
+# requirements-web.txt instead (no PySide6).
+fastapi==0.165.0
+uvicorn[standard]==0.55.0
