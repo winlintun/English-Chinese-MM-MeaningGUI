@@ -19,8 +19,10 @@ Pieces:
 The local SQLite file is never destroyed: it stays the offline fallback
 copy (opened read-only while the server is unreachable).
 """
+import queue
 import re
 import sqlite3
+import threading
 import urllib.parse
 
 try:  # optional dependency — the app still runs without it
@@ -32,9 +34,9 @@ except ImportError:  # pragma: no cover - exercised via mocks in tests
 
 __all__ = [
     "DatabaseError", "PgConnection", "translate_sql", "pg_backend_ready",
-    "open_pg_connection", "init_postgres_schema", "pg_word_count",
-    "copy_sqlite_to_pg", "copy_pg_to_sqlite", "ensure_database",
-    "missing_database_name",
+    "open_pg_connection", "close_pg_pools", "init_postgres_schema",
+    "pg_word_count", "copy_sqlite_to_pg", "copy_pg_to_sqlite",
+    "ensure_database", "missing_database_name",
 ]
 
 # Fingerprint marker files stay next to the SQLite mirror file (db.py).
@@ -113,8 +115,9 @@ class PgConnection:
 
     dialect = "postgres"
 
-    def __init__(self, conn):
+    def __init__(self, conn, on_close=None):
         self._conn = conn
+        self._on_close = on_close
 
     def execute(self, sql, params=()):
         try:
@@ -134,13 +137,26 @@ class PgConnection:
         return _CursorAdapter(cursor)
 
     def commit(self):
-        self._conn.commit()
+        try:
+            self._conn.commit()
+        except psycopg.Error as exc:
+            raise DatabaseError(str(exc)) from exc
 
     def rollback(self):
-        self._conn.rollback()
+        try:
+            self._conn.rollback()
+        except psycopg.Error as exc:
+            raise DatabaseError(str(exc)) from exc
 
     def close(self):
-        self._conn.close()
+        if self._on_close is not None:
+            release, self._on_close = self._on_close, None
+            release(self._conn)
+            return
+        try:
+            self._conn.close()
+        except psycopg.Error:
+            pass
 
     def cursor(self):
         return self._conn.cursor()
@@ -219,12 +235,84 @@ def ensure_database(url, timeout=5):
             % (name, exc))
 
 
-def open_pg_connection(url, timeout=10):
-    """Open a translated PostgreSQL connection or raise DatabaseError."""
+_PG_POOL_MAX_IDLE = 4
+_pg_pools = {}
+_pg_pools_lock = threading.Lock()
+
+
+def _pool_for(url):
+    with _pg_pools_lock:
+        pool = _pg_pools.get(url)
+        if pool is None:
+            pool = queue.LifoQueue(maxsize=_PG_POOL_MAX_IDLE)
+            _pg_pools[url] = pool
+        return pool
+
+
+def _release_to_pool(url, raw_conn):
+    """Return a clean, open connection to the idle pool or close it."""
+    try:
+        if getattr(raw_conn, "closed", False) or getattr(raw_conn, "broken", False):
+            raw_conn.close()
+            return
+        # Ensure no open transaction leaks into the next borrower.
+        try:
+            raw_conn.rollback()
+        except Exception:
+            raw_conn.close()
+            return
+        _pool_for(url).put_nowait(raw_conn)
+    except queue.Full:
+        try:
+            raw_conn.close()
+        except Exception:
+            pass
+    except Exception:
+        try:
+            raw_conn.close()
+        except Exception:
+            pass
+
+
+def close_pg_pools():
+    """Close all idle pooled PostgreSQL connections (e.g. on fallback)."""
+    with _pg_pools_lock:
+        pools = list(_pg_pools.values())
+        _pg_pools.clear()
+    for pool in pools:
+        while True:
+            try:
+                raw_conn = pool.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                raw_conn.close()
+            except Exception:
+                pass
+
+
+def open_pg_connection(url, timeout=10, pooled=True):
+    """Open a translated PostgreSQL connection (reusing an idle pooled one)."""
     if psycopg is None:
         raise DatabaseError("psycopg is not installed")
+    if pooled:
+        pool = _pool_for(url)
+        while True:
+            try:
+                raw_conn = pool.get_nowait()
+            except queue.Empty:
+                break
+            if not getattr(raw_conn, "closed", False) and not getattr(raw_conn, "broken", False):
+                return PgConnection(
+                    raw_conn, on_close=lambda c: _release_to_pool(url, c))
+            try:
+                raw_conn.close()
+            except Exception:
+                pass
     try:
-        return PgConnection(psycopg.connect(url, connect_timeout=max(1, int(timeout))))
+        raw_conn = psycopg.connect(url, connect_timeout=max(1, int(timeout)))
+        on_close = (lambda c: _release_to_pool(url, c)) if pooled else None
+        return PgConnection(raw_conn, on_close=on_close)
     except psycopg.Error as exc:
         raise DatabaseError(str(exc)) from exc
 
@@ -380,10 +468,17 @@ def copy_pg_to_sqlite(pg_conn, sqlite_conn):
             "ORDER BY hanzi").fetchall()],
     )
     sqlite_conn.executemany(
-        "INSERT INTO word_chars (word_id, entry_index, position, hanzi, "
-        "pinyin, english, myanmar, note) VALUES (?,?,?,?,?,?,?,?)",
+        "INSERT INTO word_chars (id, word_id, entry_index, position, hanzi, "
+        "pinyin, english, myanmar, note) VALUES (?,?,?,?,?,?,?,?,?)",
         [tuple(row) for row in pg_conn.execute(
-            "SELECT word_id, entry_index, position, hanzi, pinyin, english, "
-            "myanmar, note FROM word_chars "
-            "ORDER BY word_id, entry_index, position").fetchall()],
+            "SELECT id, word_id, entry_index, position, hanzi, pinyin, "
+            "english, myanmar, note FROM word_chars "
+            "ORDER BY id").fetchall()],
     )
+    for table in ("words", "hanzi", "word_chars"):
+        src = pg_conn.execute("SELECT COUNT(*) FROM %s" % table).fetchone()[0]
+        dst = sqlite_conn.execute("SELECT COUNT(*) FROM %s" % table).fetchone()[0]
+        if src != dst:
+            raise DatabaseError(
+                "%s mirror incomplete: %d rows locally, %d expected"
+                % (table, dst, src))

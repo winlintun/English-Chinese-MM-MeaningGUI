@@ -46,7 +46,15 @@ export async function refreshLibrary() {
   await loadWords(true);
 }
 
+let wordsRequestToken = 0;
+let wordsAbortController = null;
+
 export async function loadWords(reset) {
+  const token = ++wordsRequestToken;
+  if (wordsAbortController) wordsAbortController.abort();
+  const controller = new AbortController();
+  wordsAbortController = controller;
+
   if (reset) {
     state.offset = 0;
     state.shown = 0;
@@ -60,9 +68,22 @@ export async function loadWords(reset) {
     limit: String(state.limit),
     offset: String(state.offset),
   });
-  const data = await api("GET", "/api/words?" + params.toString());
+  let data;
+  try {
+    data = await api("GET", "/api/words?" + params.toString(), undefined, {
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (err && err.name === "AbortError") return;
+    throw err;
+  }
+  if (token !== wordsRequestToken) return;
+  if (reset) {
+    state.shown = 0;
+    $("wordList").textContent = "";
+  }
   renderWords(data, reset);
-  await maybeLoadDictionary(data);
+  await maybeLoadDictionary(data, token, controller.signal);
 }
 
 function renderWords(data, reset) {
@@ -136,7 +157,7 @@ function buildWordRow(word, number) {
   return row;
 }
 
-async function maybeLoadDictionary(data) {
+async function maybeLoadDictionary(data, token, signal) {
   const section = $("dictSection");
   const dictRows = $("dictRows");
   if (!state.search || !/[A-Za-z]/.test(state.search) || data.words.length > 0) {
@@ -146,11 +167,18 @@ async function maybeLoadDictionary(data) {
   dictRows.textContent = "";
   let results = [];
   try {
-    const dict = await api("GET", "/api/dictionary?q=" + encodeURIComponent(state.search));
+    const dict = await api(
+      "GET",
+      "/api/dictionary?q=" + encodeURIComponent(state.search),
+      undefined,
+      signal ? { signal } : undefined
+    );
     results = dict.results;
   } catch (err) {
+    if (err && err.name === "AbortError") return;
     results = [];
   }
+  if (token !== undefined && token !== wordsRequestToken) return;
   if (!results.length) {
     section.hidden = true;
     return;

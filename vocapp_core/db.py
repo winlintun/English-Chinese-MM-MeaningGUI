@@ -40,6 +40,7 @@ _backend_state = {
     "reason": "",         # why the fallback was entered
 }
 _backend_lock = threading.Lock()
+_fallback_lock = threading.Lock()
 
 
 def _set_backend(mode, url="", read_only=False, reason=""):
@@ -348,10 +349,11 @@ def load_word_breakdown(word_id):
     Retries once on the local fallback if the PostgreSQL session dies
     mid-request (``db_session`` has already switched backends).
     """
+    was_read_only = db_read_only()
     try:
         return _load_word_breakdown_once(word_id)
     except core_pg.DatabaseError:
-        if not db_read_only():
+        if not was_read_only and db_read_only():
             return _load_word_breakdown_once(word_id)
         raise
 
@@ -652,12 +654,33 @@ def _init_sqlite(backup=True):
 
 def _enter_fallback(reason):
     """Offline fallback: local SQLite stays readable, never writable."""
-    # Idempotent and cheap on an up-to-date file; it also prepares a
-    # fresh clone's schema before the first read-only session.
-    _init_sqlite(backup=False)
-    _set_backend(mode="sqlite", read_only=True, reason=reason)
-    print("PostgreSQL unreachable — serving the local SQLite file "
-          "read-only (%s)" % reason)
+    with _fallback_lock:
+        if db_read_only():
+            return
+        core_pg.close_pg_pools()
+        # Idempotent and cheap on an up-to-date file; it also prepares a
+        # fresh clone's schema before the first read-only session.
+        _init_sqlite(backup=False)
+        _set_backend(mode="sqlite", read_only=True, reason=reason)
+        print("PostgreSQL unreachable — serving the local SQLite file "
+              "read-only (%s)" % reason)
+
+
+def try_reconnect_postgres():
+    """Re-probe PostgreSQL when currently in offline read-only fallback.
+
+    Returns True when PostgreSQL is reachable and active again.
+    """
+    url = current_database_url()
+    if not url:
+        return False
+    if not db_read_only() and current_backend()["mode"] == "postgres":
+        return True
+    ok, _reason = core_pg.pg_backend_ready(url, timeout=PG_PROBE_TIMEOUT)
+    if not ok:
+        return False
+    with _fallback_lock:
+        return _init_postgres(url, backup=False)
 
 
 def _init_postgres(url, backup=True):
@@ -719,7 +742,6 @@ def _refresh_sqlite_mirror(pg_conn, force=False):
     _init_sqlite(backup=False)
     conn = connect_db(db_path=db_path)
     try:
-        current = _db_data_fingerprint(conn)
         stored = None
         if os.path.exists(marker_file):
             with open(marker_file, "r", encoding="utf-8") as handle:
@@ -730,11 +752,13 @@ def _refresh_sqlite_mirror(pg_conn, force=False):
         # No marker + an empty/absent local file is a virgin mirror, not a
         # dirty one: overwrite it with the server copy and arm the marker.
         fresh_mirror = stored is None and (not had_local or local_empty)
-        if stored != current and not force and not fresh_mirror:
-            print("Local SQLite file changed since the last sync — mirror "
-                  "refresh skipped (run migrate_sqlite_to_postgres.py "
-                  "--push or --mirror to reconcile)")
-            return False
+        if not force and not fresh_mirror:
+            current = _db_data_fingerprint(conn)
+            if stored != current:
+                print("Local SQLite file changed since the last sync — mirror "
+                      "refresh skipped (run migrate_sqlite_to_postgres.py "
+                      "--push or --mirror to reconcile)")
+                return False
         core_pg.copy_pg_to_sqlite(pg_conn, conn)
         conn.commit()
         with open(marker_file, "w", encoding="utf-8") as handle:

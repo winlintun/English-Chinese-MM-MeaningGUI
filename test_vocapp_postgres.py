@@ -213,6 +213,22 @@ class TestPgConnectionWrapper(unittest.TestCase):
         with self.assertRaises(sqlite3.Error):
             conn.execute("SELECT 1")
 
+    def test_commit_and_rollback_errors_surface_as_database_error(self):
+        error = core_pg.psycopg.OperationalError("lost connection during commit")
+        fake = _FakePgConn()
+        fake.commit = mock.Mock(side_effect=error)
+        fake.rollback = mock.Mock(side_effect=error)
+        conn = core_pg.PgConnection(fake)
+        with self.assertRaises(core_pg.DatabaseError):
+            conn.commit()
+        with self.assertRaises(core_pg.DatabaseError):
+            conn.rollback()
+
+    def test_search_clauses_uses_lower_for_pg_case_insensitivity(self):
+        clause, _params = vocapp.search_clauses("Apple")
+        self.assertIn("LOWER(english) LIKE LOWER(?)", clause)
+        self.assertIn("LOWER(category) LIKE LOWER(?)", clause)
+
     def test_commit_close_cursor_passthrough(self):
         fake = _FakePgConn()
         conn = core_pg.PgConnection(fake)

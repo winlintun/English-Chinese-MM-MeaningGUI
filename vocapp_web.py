@@ -14,17 +14,20 @@ Environment:
     VOCAPP_DATABASE_URL   home-server PostgreSQL primary (see vocapp_core.pg);
                           unreachable server -> read-only SQLite fallback
 """
+import concurrent.futures
 import contextlib
 import datetime
 import hashlib
 import hmac
 import os
 import sqlite3
+import threading
 import time
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
 
 from vocapp_core.config import CATEGORIES, FONT_DIR
 from vocapp_core.db import (
@@ -36,6 +39,7 @@ from vocapp_core.db import (
     load_word_breakdown,
     rebuild_word_chars,
     store_sound,
+    try_reconnect_postgres,
 )
 from vocapp_core.lookup import (
     fetch_sound,
@@ -56,10 +60,78 @@ __all__ = ["app"]
 
 SESSION_COOKIE = "vocapp_session"
 SESSION_TTL_SECONDS = 30 * 24 * 3600
+_LOGIN_RATE_LIMIT = 10
+_LOGIN_WINDOW_SECONDS = 60.0
+_login_attempts = {}
+_login_attempts_lock = threading.Lock()
 _WORD_COLUMNS = ("id", "english", "chinese", "category", "myanmar", "sound")
 _SORTABLE = set(_WORD_COLUMNS)
 _WEB_STATIC_DIR = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "web_static")
+
+
+class LoginPayload(BaseModel):
+    password: str = Field(default="", max_length=256)
+
+
+class WordPayload(BaseModel):
+    english: str = Field(default="", max_length=300)
+    myanmar: str = Field(default="", max_length=1000)
+    chinese: str = Field(default="", max_length=300)
+    category: str = Field(default="", max_length=100)
+
+
+class ChinesePayload(BaseModel):
+    chinese: str = Field(default="", max_length=300)
+
+
+class BreakdownModePayload(BaseModel):
+    mode: str = Field(default="", max_length=20)
+
+
+class GlossPayload(BaseModel):
+    myanmar: str = Field(default="", max_length=500)
+
+
+class LookupPayload(BaseModel):
+    english: str = Field(default="", max_length=300)
+
+
+def _client_ip(request: Request):
+    cf_ip = (request.headers.get("cf-connecting-ip") or "").strip()
+    if cf_ip:
+        return cf_ip
+    return request.client.host if request.client else "unknown"
+
+
+def _is_https_request(request: Request):
+    if request.url.scheme == "https":
+        return True
+    proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    return proto == "https"
+
+
+def _check_login_rate_limit(ip):
+    now = time.monotonic()
+    cutoff = now - _LOGIN_WINDOW_SECONDS
+    with _login_attempts_lock:
+        recent = [t for t in _login_attempts.get(ip, []) if t > cutoff]
+        if recent:
+            _login_attempts[ip] = recent
+        else:
+            _login_attempts.pop(ip, None)
+        return len(recent) >= _LOGIN_RATE_LIMIT
+
+
+def _record_login_failure(ip):
+    now = time.monotonic()
+    with _login_attempts_lock:
+        _login_attempts.setdefault(ip, []).append(now)
+
+
+def _clear_login_failures(ip):
+    with _login_attempts_lock:
+        _login_attempts.pop(ip, None)
 
 
 # --------------------------------------------------------------------------
@@ -140,6 +212,20 @@ async def _database_error_handler(_request, exc):
 
 
 @app.middleware("http")
+async def _security_headers(request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "same-origin")
+    response.headers.setdefault(
+        "Content-Security-Policy",
+        "default-src 'self'; media-src 'self' blob:; style-src 'self'; "
+        "script-src 'self'; img-src 'self' data:; font-src 'self'",
+    )
+    return response
+
+
+@app.middleware("http")
 async def _require_login(request, call_next):
     """Protect every /api/* route except the auth endpoints and health.
 
@@ -156,7 +242,9 @@ async def _require_login(request, call_next):
 
 
 @app.get("/healthz")
-def healthz():
+def healthz(retry: int = 0):
+    if retry and db_read_only():
+        try_reconnect_postgres()
     backend = current_backend()
     return {
         "status": "ok",
@@ -176,19 +264,35 @@ def auth_status(request: Request):
 
 
 @app.post("/api/auth/login")
-def login(body: dict):
+def login(body: LoginPayload, request: Request):
     password = current_web_password()
     if not password:
         return {"ok": True, "message": "no password configured"}
-    supplied = str(body.get("password") or "")
+    ip = _client_ip(request)
+    if _check_login_rate_limit(ip):
+        raise HTTPException(
+            status_code=429,
+            detail={"code": "rate_limited",
+                    "message": "ကြိုးစားမှု များလွန်းနေသည် — ခဏစောင့်ပြီး ပြန်စမ်းပါ။"})
+    supplied = body.password or ""
     if not hmac.compare_digest(
             supplied.encode("utf-8"), password.encode("utf-8")):
-        time.sleep(0.4)  # slow down guessing
+        _record_login_failure(ip)
         raise HTTPException(status_code=401, detail="wrong password")
+    _clear_login_failures(ip)
     response = JSONResponse({"ok": True})
     response.set_cookie(
         SESSION_COOKIE, _make_token(password), max_age=SESSION_TTL_SECONDS,
-        httponly=True, samesite="lax")
+        httponly=True, samesite="lax", secure=_is_https_request(request))
+    return response
+
+
+@app.post("/api/auth/logout")
+def logout(request: Request):
+    response = JSONResponse({"ok": True})
+    response.delete_cookie(
+        SESSION_COOKIE, httponly=True, samesite="lax",
+        secure=_is_https_request(request))
     return response
 
 
@@ -216,11 +320,11 @@ def _normalize_category(value, known):
     return CATEGORIES[0]
 
 
-def _read_word_payload(body, known):
-    english = normalize_myanmar_text(str(body.get("english") or ""))
-    myanmar = normalize_myanmar_text(str(body.get("myanmar") or ""))
+def _read_word_payload(body: WordPayload, known):
+    english = normalize_myanmar_text(body.english or "")
+    myanmar = normalize_myanmar_text(body.myanmar or "")
     chinese = normalize_chinese_entry(
-        normalize_myanmar_text(str(body.get("chinese") or "")))
+        normalize_myanmar_text(body.chinese or ""))
     if not english or not myanmar:
         raise HTTPException(
             status_code=400,
@@ -232,7 +336,7 @@ def _read_word_payload(body, known):
             detail={"code": "zawgyi",
                     "message": "Zawgyi စာလုံးများ မသိမ်းနိုင်ပါ — Unicode "
                                "သာ သုံးပါ။"})
-    category = _normalize_category(str(body.get("category") or ""), known)
+    category = _normalize_category(body.category or "", known)
     return english, chinese, myanmar, category
 
 
@@ -314,7 +418,7 @@ def list_words(search: str = "", category: str = "", sort: str = "id",
 
 
 @app.post("/api/words", status_code=201)
-def create_word(body: dict):
+def create_word(body: WordPayload):
     _ensure_writable()
     with db_session() as conn:
         english, chinese, myanmar, category = _read_word_payload(
@@ -338,17 +442,25 @@ def get_word(word_id: int):
 
 
 @app.put("/api/words/{word_id}")
-def update_word(word_id: int, body: dict):
+def update_word(word_id: int, body: WordPayload):
     _ensure_writable()
     with db_session() as conn:
-        if not conn.execute(
-                "SELECT 1 FROM words WHERE id=?", (word_id,)).fetchone():
+        existing = conn.execute(
+            "SELECT english FROM words WHERE id=?", (word_id,)).fetchone()
+        if not existing:
             raise HTTPException(status_code=404, detail="word not found")
         english, chinese, myanmar, category = _read_word_payload(
             body, _known_categories(conn))
-        conn.execute(
-            "UPDATE words SET english=?, chinese=?, myanmar=?, category=? "
-            "WHERE id=?", (english, chinese, myanmar, category, word_id))
+        # Clear stale pronunciation audio when the English spelling changed.
+        if english.strip().lower() != (existing[0] or "").strip().lower():
+            conn.execute(
+                "UPDATE words SET english=?, chinese=?, myanmar=?, category=?, "
+                "sound=NULL WHERE id=?",
+                (english, chinese, myanmar, category, word_id))
+        else:
+            conn.execute(
+                "UPDATE words SET english=?, chinese=?, myanmar=?, category=? "
+                "WHERE id=?", (english, chinese, myanmar, category, word_id))
         rebuild_word_chars(conn, [word_id])
         conn.commit()
     return {"ok": True, "id": word_id}
@@ -368,10 +480,10 @@ def delete_word(word_id: int):
 
 
 @app.post("/api/words/{word_id}/chinese")
-def add_chinese(word_id: int, body: dict):
+def add_chinese(word_id: int, body: ChinesePayload):
     _ensure_writable()
     chinese = normalize_chinese_entry(
-        normalize_myanmar_text(str(body.get("chinese") or "")))
+        normalize_myanmar_text(body.chinese or ""))
     if not chinese:
         raise HTTPException(
             status_code=400,
@@ -406,7 +518,11 @@ def word_audio(word_id: int, fetch: int = 0):
             store_sound(word_id, sound)
     if not sound:
         raise HTTPException(status_code=404, detail="no audio stored")
-    return Response(content=sound, media_type="audio/mpeg")
+    return Response(
+        content=sound,
+        media_type="audio/mpeg",
+        headers={"Cache-Control": "private, max-age=86400"},
+    )
 
 
 # --------------------------------------------------------------------------
@@ -511,9 +627,9 @@ def word_breakdown(word_id: int):
 
 
 @app.post("/api/words/{word_id}/breakdown_mode")
-def set_breakdown_mode(word_id: int, body: dict):
+def set_breakdown_mode(word_id: int, body: BreakdownModePayload):
     _ensure_writable()
-    mode = str(body.get("mode") or "")
+    mode = body.mode or ""
     if mode not in ("auto", "whole"):
         raise HTTPException(status_code=400, detail="mode must be auto|whole")
     with db_session() as conn:
@@ -528,7 +644,7 @@ def set_breakdown_mode(word_id: int, body: dict):
 
 
 @app.post("/api/hanzi/{char}/gloss")
-def curate_gloss(char: str, body: dict):
+def curate_gloss(char: str, body: GlossPayload):
     """Curate one character's Myanmar gloss (mirrors _save_gloss).
 
     An empty or '-' gloss means "explicitly no gloss" (tombstone) and blocks
@@ -541,7 +657,7 @@ def curate_gloss(char: str, body: dict):
             status_code=400,
             detail={"code": "invalid_char",
                     "message": "တရုတ်စာလုံး တစ်လုံးသာ ပို့ရပါမည်။"})
-    myanmar = normalize_myanmar_text(str(body.get("myanmar") or ""))
+    myanmar = normalize_myanmar_text(body.myanmar or "")
     if myanmar == "-":
         myanmar = ""
     if myanmar and looks_like_zawgyi(myanmar):
@@ -598,12 +714,15 @@ def dictionary(q: str = ""):
 
 
 @app.post("/api/lookup")
-def lookup(body: dict):
-    term = normalize_myanmar_text(str(body.get("english") or ""))
+def lookup(body: LookupPayload):
+    term = normalize_myanmar_text(body.english or "")
     if not term:
         raise HTTPException(status_code=400, detail="english term required")
-    myanmar, myanmar_source = lookup_myanmar_detailed(term)
-    chinese = lookup_chinese(term)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        mm_future = pool.submit(lookup_myanmar_detailed, term)
+        cn_future = pool.submit(lookup_chinese, term)
+        myanmar, myanmar_source = mm_future.result()
+        chinese = cn_future.result()
     return {
         "myanmar": myanmar or "",
         "myanmar_source": myanmar_source or "",

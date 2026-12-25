@@ -272,6 +272,14 @@ class TestDatabaseAndBreakdown(_TempDbMixin, unittest.TestCase):
             conn.commit()
         self.assertTrue(vocapp.backup_database_if_changed())
 
+    def test_export_csv_neutralizes_formula_injection(self):
+        path = os.path.join(self._tmpdir.name, "formula.csv")
+        vocapp.export_csv(path, [(1, "=CMD()", "", "TOEIC", "+1+1")])
+        with open(path, encoding="utf-8-sig") as handle:
+            text = handle.read()
+        self.assertIn("'=CMD()", text)
+        self.assertIn("'+1+1", text)
+
 
 class TestLookupAndNetwork(_TempDbMixin, unittest.TestCase):
     def _create_fake_ornagai(self):

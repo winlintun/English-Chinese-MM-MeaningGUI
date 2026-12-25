@@ -29,11 +29,16 @@ export function setHint(text, isError) {
   hint.hidden = !text;
 }
 
-/* Pronunciation plays from the stored MP3; fetching is a read too, so
-   sounds keep working in offline read-only mode. */
+/* Pronunciation plays from the stored MP3; when online, missing audio is
+   fetched and stored on demand. When offline, stored audio still plays. */
 export function playSound(word) {
+  if (state.readOnly && !word.has_sound) {
+    toast(offlineNotice());
+    return;
+  }
   const player = $("player");
-  player.src = "/api/words/" + word.id + "/audio?fetch=1";
+  const fetchFlag = state.readOnly ? "" : "?fetch=1";
+  player.src = "/api/words/" + word.id + "/audio" + fetchFlag;
   player.play().catch(() => toast("“" + word.english + "” အသံ မရပါ"));
   toast("“" + word.english + "” အသံ ဖွင့်နေ…");
 }

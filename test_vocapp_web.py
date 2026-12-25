@@ -212,6 +212,36 @@ class TestWebAuth(_WebServerMixin, unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(data.get("total"), 0)
 
+    def test_logout_clears_session_and_blocks_api(self):
+        self.assertEqual(self.login()[0], 200)
+        status, data = self.http("POST", "/api/auth/logout")
+        self.assertEqual(status, 200)
+        self.assertTrue(data.get("ok"))
+        status, _ = self.http("GET", "/api/stats")
+        self.assertEqual(status, 401)
+
+    def test_login_rate_limit_returns_429(self):
+        vocapp_web._clear_login_failures("127.0.0.1")
+        try:
+            for _ in range(vocapp_web._LOGIN_RATE_LIMIT):
+                status, _ = self.http(
+                    "POST", "/api/auth/login", {"password": "bad"}, authed=False)
+                self.assertEqual(status, 401)
+            status, data = self.http(
+                "POST", "/api/auth/login", {"password": "bad"}, authed=False)
+            self.assertEqual(status, 429)
+            self.assertEqual(data["detail"]["code"], "rate_limited")
+        finally:
+            vocapp_web._clear_login_failures("127.0.0.1")
+
+    def test_security_headers_present(self):
+        url = "http://127.0.0.1:%d/healthz" % self.PORT
+        with urllib.request.urlopen(url, timeout=10) as resp:
+            headers = {k.lower(): v for k, v in resp.headers.items()}
+        self.assertEqual(headers.get("x-content-type-options"), "nosniff")
+        self.assertEqual(headers.get("x-frame-options"), "DENY")
+        self.assertIn("default-src 'self'", headers.get("content-security-policy", ""))
+
 
 class TestWebOpenMode(_WebServerMixin, unittest.TestCase):
     """With no password configured (LAN mode) the API stays open."""
@@ -340,6 +370,23 @@ class TestWebWords(_WebServerMixin, unittest.TestCase):
         status, data = self.http("GET", "/api/words/1")
         self.assertEqual(data["myanmar"], "အောင်မြင်မှုကြီး")
         self.assertEqual(data["category"], "TextBook")
+        self.assertTrue(data["has_sound"])
+
+    def test_update_word_clears_stale_sound_when_english_changes(self):
+        status, _ = self.http(
+            "PUT", "/api/words/1",
+            {"english": "accomplishment", "myanmar": "အောင်မြင်မှု",
+             "chinese": "成績 (chéngjì)", "category": "TOEIC"})
+        self.assertEqual(status, 200)
+        status, data = self.http("GET", "/api/words/1")
+        self.assertEqual(data["english"], "accomplishment")
+        self.assertFalse(data["has_sound"])
+
+    def test_oversized_payload_rejected_with_422(self):
+        status, _ = self.http(
+            "POST", "/api/words",
+            {"english": "a" * 500, "myanmar": "မြန်မာ"})
+        self.assertEqual(status, 422)
 
     def test_update_missing_word_is_404(self):
         status, _ = self.http(

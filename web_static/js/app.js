@@ -41,9 +41,11 @@ async function checkBackendHealth() {
 }
 
 async function startApp() {
-  await refreshCategories();
-  await refreshStats();
-  await loadWords(true);
+  await Promise.all([
+    refreshCategories(),
+    refreshStats(),
+    loadWords(true),
+  ]);
 }
 
 function switchView(name) {
@@ -61,13 +63,21 @@ function switchView(name) {
 
 async function retryConnect() {
   try {
-    const health = await api("GET", "/healthz");
+    const health = await api("GET", "/healthz?retry=1");
     if (!health.db_read_only) {
       location.reload();   /* back online — a fresh boot re-enables writes */
       return;
     }
   } catch (err) { /* still offline */ }
   toast("Server မရသေးပါ — နောက်မှ ပြန်စမ်းပါ");
+}
+
+async function doLogout() {
+  try {
+    await api("POST", "/api/auth/logout");
+  } catch (err) { /* ignore */ }
+  stopTimer();
+  showLogin();
 }
 
 function bindApp() {
@@ -77,11 +87,14 @@ function bindApp() {
     try {
       await api("POST", "/api/auth/login", { password: $("loginPassword").value });
       $("loginPassword").value = "";
+      $("btnLogout").hidden = false;
       showApp();
       await startApp();
     } catch (err) {
       const box = $("loginError");
-      box.textContent = "စကားဝှက် မှားနေသည် — ပြန်ရိုက်ပါ";
+      box.textContent = (err && err.status === 429)
+        ? (err.message || "ကြိုးစားမှု များလွန်းနေသည် — ခဏစောင့်ပြီး ပြန်စမ်းပါ")
+        : "စကားဝှက် မှားနေသည် — ပြန်ရိုက်ပါ";
       box.hidden = false;
     }
   });
@@ -89,6 +102,7 @@ function bindApp() {
   $("tabLibrary").addEventListener("click", () => switchView("library"));
   $("tabQuiz").addEventListener("click", () => switchView("quiz"));
   $("themeToggle").addEventListener("click", toggleTheme);
+  $("btnLogout").addEventListener("click", doLogout);
   $("btnRetryConnect").addEventListener("click", retryConnect);
 
   bindEditor();
@@ -105,6 +119,7 @@ async function boot() {
   await checkBackendHealth();
   try {
     const status = await api("GET", "/api/auth/status");
+    $("btnLogout").hidden = !status.auth_required;
     if (status.auth_required && !status.authenticated) {
       showLogin();
       return;

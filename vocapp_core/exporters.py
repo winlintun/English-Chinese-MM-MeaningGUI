@@ -9,6 +9,19 @@ from PySide6.QtGui import QFont, QPageLayout, QPageSize, QPdfWriter, QTextDocume
 from vocapp_core.theme import resolve_myanmar_font_family
 
 EXPORT_HEADERS = ("ID", "English", "Chinese", "Category", "Myanmar")
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _safe_spreadsheet_cell(value):
+    """Neutralize CSV/Excel formula injection on string cells."""
+    if value is None:
+        return ""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return value
+    text = str(value)
+    if text and text[0] in _FORMULA_PREFIXES:
+        return "'" + text
+    return text
 
 
 def export_csv(path, rows):
@@ -16,7 +29,8 @@ def export_csv(path, rows):
     with open(path, "w", newline="", encoding="utf-8-sig") as handle:
         writer = csv.writer(handle)
         writer.writerow(EXPORT_HEADERS)
-        writer.writerows(rows)
+        for row in rows:
+            writer.writerow([_safe_spreadsheet_cell(v) for v in row])
 
 
 def export_markdown(path, rows):
@@ -57,7 +71,7 @@ def export_excel(path, rows):
         cell.border = cell_border
         cell.alignment = Alignment(vertical="center")
     for row in rows:
-        sheet.append(tuple(str(value or "") for value in row))
+        sheet.append(tuple(str(_safe_spreadsheet_cell(value)) for value in row))
     for number, header in enumerate(EXPORT_HEADERS, start=1):
         width = max(len(header) + 4, 12)
         if header == "Myanmar" or header == "English":

@@ -14,7 +14,9 @@ export async function openBreakdown(wordId) {
   try {
     data = await api("GET", "/api/words/" + wordId + "/breakdown");
   } catch (err) {
-    toast("ဤစကားလုံးတွင် ခွဲပြရန် တရုတ်စာ မရှိပါ");
+    toast(err && err.status === 404
+      ? "ဤစကားလုံးတွင် ခွဲပြရန် တရုတ်စာ မရှိပါ"
+      : (err && err.message) || "အချက်အလက် မယူနိုင်ပါ");
     return;
   }
   state.breakdownWordId = wordId;
@@ -42,7 +44,7 @@ export async function openBreakdown(wordId) {
 function sourceChip(charRow, data) {
   const source = (data.sources[charRow.hanzi] || "").toLowerCase();
   if (source === "curated") return el("span", "chip curated", "စိစစ်ပြီး");
-  if (source === "tombstone") return el("span", "chip", "အဓိပ္ပာယ်မရို");
+  if (source === "tombstone") return el("span", "chip", "အဓိပ္ပာယ်မရှိ");
   if (source === "note" && !charRow.myanmar) return el("span", "chip", "မှတ်ချက်");
   return el("span", "chip", "အလိုအလျောက်");
 }

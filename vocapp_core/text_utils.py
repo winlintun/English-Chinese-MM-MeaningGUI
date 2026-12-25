@@ -227,15 +227,19 @@ def like_pattern(value):
 
 
 def search_clauses(term):
-    """(sql, params) matching ``term`` across word fields and char Myanmar glosses."""
+    """(sql, params) matching ``term`` across word fields and char Myanmar glosses.
+
+    Uses LOWER(...) on ASCII-bearing columns so searches are case-insensitive
+    on PostgreSQL as well as SQLite.
+    """
     chinese_variants = [term]
     converted = _simplified_to_traditional(term)
     if converted != term:
         chinese_variants.append(converted)
-    chinese_alts = " OR ".join(["chinese LIKE ? ESCAPE '\\'"] * len(chinese_variants))
+    chinese_alts = " OR ".join(["LOWER(chinese) LIKE LOWER(?) ESCAPE '\\'"] * len(chinese_variants))
     clause = (
-        "(english LIKE ? ESCAPE '\\' OR myanmar LIKE ? ESCAPE '\\' "
-        "OR category LIKE ? ESCAPE '\\' OR %s "
+        "(LOWER(english) LIKE LOWER(?) ESCAPE '\\' OR myanmar LIKE ? ESCAPE '\\' "
+        "OR LOWER(category) LIKE LOWER(?) ESCAPE '\\' OR %s "
         "OR words.id IN (SELECT word_id FROM word_chars "
         "WHERE myanmar LIKE ? ESCAPE '\\') "
         "OR words.id IN (SELECT c2.word_id FROM word_chars c2 "

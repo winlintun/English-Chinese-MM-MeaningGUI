@@ -266,12 +266,25 @@ class ChineseBreakdownDialog(QDialog):
         simplified = {}
         if not self._rows:
             return sources, simplified
+        needed = set()
+        for row in self._rows:
+            raw = row[2] or ""
+            if raw:
+                needed.add(raw)
+                needed.update(_HANZI_RE.findall(raw))
+        if not needed:
+            return sources, simplified
+        wanted = sorted(needed)
         with db_session() as conn:
-            for hanzi, source, simp in conn.execute(
-                    "SELECT hanzi, source, simplified FROM hanzi"):
-                sources[hanzi] = source or ""
-                if simp and simp != hanzi:
-                    simplified[hanzi] = simp
+            for start in range(0, len(wanted), 500):
+                chunk = wanted[start:start + 500]
+                for hanzi, source, simp in conn.execute(
+                        "SELECT hanzi, source, simplified FROM hanzi "
+                        "WHERE hanzi IN (%s)" % ",".join("?" * len(chunk)),
+                        chunk):
+                    sources[hanzi] = source or ""
+                    if simp and simp != hanzi:
+                        simplified[hanzi] = simp
         return sources, simplified
 
     def _reload(self):
@@ -1051,13 +1064,13 @@ class VocabApp(QMainWindow):
                            "Found offline ✓" if mm_source == "offline"
                            else "အွန်လိုင်းမှ တွေ့ရှိ ✓", "accent_text")
             filled.append("Myanmar")
-        elif self.mm_hint.text().startswith("Searching "):
+        elif self.mm_hint.property("hintRole") == "muted":
             self._set_hint(self.mm_hint, "မတွေ့ — ကိုယ်တိုင် ဖြည့်ပါ", "danger_text")
         if cn and not self.ent_cn.text().strip():
             self.ent_cn.setText(normalize_chinese_entry(cn))
             self._set_hint(self.cn_hint, "အွန်လိုင်းမှ တွေ့ရှိ ✓", "accent_text")
             filled.append("Chinese")
-        elif self.cn_hint.text().startswith("Searching "):
+        elif self.cn_hint.property("hintRole") == "muted":
             self._set_hint(self.cn_hint, "မတွေ့ — ကိုယ်တိုင် ဖြည့်ပါ", "danger_text")
         if filled:
             self.status_label.setText(f"“{eng}” — {' & '.join(filled)} ဖြည့်ပြီး")
@@ -1270,8 +1283,14 @@ class VocabApp(QMainWindow):
             self.status_label.setText("ကြိုပြသရန် တရုတ်စာလုံး ရိုက်ထည့်ပါ")
             return
         entries = split_chinese_entries(cn)
+        needed = set()
+        for entry in entries:
+            chars = _HANZI_RE.findall(entry["core"])
+            needed.update(chars)
+            needed.add(entry["core"])
+            needed.add("".join(chars))
         with db_session() as conn:
-            glosses = _hanzi_glosses(conn)
+            glosses = _hanzi_glosses(conn, needed)
         rows = []
         for entry in entries:
             chars = _HANZI_RE.findall(entry["core"])
@@ -1490,25 +1509,33 @@ class VocabApp(QMainWindow):
             return
         eng, cn, mm, cat = values
         word_id = self.editing_id
+        previous_english = getattr(self, "_editing_english", None)
+        english_changed = eng.strip().lower() != (previous_english or "").strip().lower()
         try:
             with db_session() as conn:
-                conn.execute(
-                    "UPDATE words SET english=?, chinese=?, myanmar=?, category=? WHERE id=?",
-                    (eng, cn, mm, cat, word_id),
-                )
+                if english_changed:
+                    conn.execute(
+                        "UPDATE words SET english=?, chinese=?, myanmar=?, category=?, "
+                        "sound=NULL WHERE id=?",
+                        (eng, cn, mm, cat, word_id),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE words SET english=?, chinese=?, myanmar=?, category=? WHERE id=?",
+                        (eng, cn, mm, cat, word_id),
+                    )
                 rebuild_word_chars(conn, [word_id])
                 conn.commit()
         except sqlite3.Error as exc:
             QMessageBox.critical(self, "သိမ်းမရပါ", f"စကားလုံး မပြင်နိုင်ပါ —\n{exc}")
             return
-        previous_english = getattr(self, "_editing_english", None)
         self.cancel_edit()
         self._clear_filter()
         self._refresh_filter_options()
         self.load_words()
         self._reveal_word(word_id)
         # Re-download when the English word changed or no audio exists yet.
-        if eng != previous_english or get_sound(word_id) is None:
+        if english_changed or get_sound(word_id) is None:
             self._queue_sound_download(word_id, eng)
         self.status_label.setText(f"#{word_id} စကားလုံး ပြင်ပြီး")
         self.ent_eng.setFocus()
@@ -1789,8 +1816,9 @@ class VocabApp(QMainWindow):
             QMessageBox.warning(self, "ထုတ်ယူမှု မအောင်မြင်", "မထောက်ပံ့သော ဖိုင်အမျိုးအစား — %s" % extension)
             return
         exporter, _filter_label = EXPORT_FORMATS[extension]
+        export_rows = [row[:len(EXPORT_HEADERS)] for row in rows]
         try:
-            exporter(path, rows)
+            exporter(path, export_rows)
         except Exception as exc:
             QMessageBox.critical(self, "ထုတ်ယူမှု မအောင်မြင်", "%s ကို ရေး၍မရပါ —\n%s" % (path, exc))
             return
@@ -1914,6 +1942,22 @@ class VocabApp(QMainWindow):
         refresh_quiz()
         quiz.setWindowModality(Qt.WindowModality.WindowModal)
         quiz.exec()
+
+    def closeEvent(self, event):
+        """Remove temporary MP3 playback files created during this session."""
+        if self._media_player is not None:
+            try:
+                self._media_player.stop()
+            except Exception:
+                pass
+        for path in list(self._sound_temp_files.values()):
+            try:
+                if path and os.path.exists(path):
+                    os.remove(path)
+            except OSError:
+                pass
+        self._sound_temp_files.clear()
+        super().closeEvent(event)
 
 
 def main():

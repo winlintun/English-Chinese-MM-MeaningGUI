@@ -3,8 +3,11 @@
 
 import { markOffline } from "./ui.js";
 
-export async function api(method, path, body) {
+export async function api(method, path, body, extraOpts) {
   const opts = { method, headers: {} };
+  if (extraOpts && extraOpts.signal) {
+    opts.signal = extraOpts.signal;
+  }
   if (body !== undefined) {
     opts.headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(body);
@@ -21,9 +24,16 @@ export async function api(method, path, body) {
     /* 503 offline: the backend fell back to the read-only copy — surface
        the banner once and keep the message for the caller's toast. */
     if (detail && detail.code === "offline") markOffline();
-    const message = (detail && (detail.message || detail)) || "request failed";
-    const error = new Error(String(message));
-    error.code = detail && detail.code;
+    let message = "request failed";
+    if (Array.isArray(detail)) {
+      message = detail.map((item) => (item && item.msg) || String(item)).join("; ");
+    } else if (detail && typeof detail === "object") {
+      message = detail.message || JSON.stringify(detail);
+    } else if (detail) {
+      message = String(detail);
+    }
+    const error = new Error(message);
+    error.code = detail && !Array.isArray(detail) ? detail.code : undefined;
     error.status = resp.status;
     throw error;
   }

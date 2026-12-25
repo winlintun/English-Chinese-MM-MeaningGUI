@@ -32,6 +32,7 @@ export async function loadQuiz() {
       : "သင့် စုစည်းမှု ဗလာဖြစ်နေသည် — စကားလုံး ထည့်သွင်းပါ";
     $("quizSummaryText").classList.add("mm");
     $("btnQuizRefresh").hidden = false;
+    $("quizSummary").hidden = false;
     return;
   }
   $("quizStatus").textContent =

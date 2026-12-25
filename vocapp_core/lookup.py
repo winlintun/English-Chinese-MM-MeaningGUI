@@ -35,6 +35,16 @@ def _current_download_interval():
     return resolve_setting("DOWNLOAD_INTERVAL", DOWNLOAD_INTERVAL)
 
 
+MAX_HTTP_BYTES = 5 * 1024 * 1024  # 5 MB cap against unbounded upstream responses
+
+
+def _read_bounded(resp, max_bytes=MAX_HTTP_BYTES):
+    data = resp.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError("HTTP response exceeded %d bytes" % max_bytes)
+    return data
+
+
 def _http_get(url, timeout=10, attempts=3):
     """GET ``url`` with a small retry/backoff."""
     scheme = urllib.parse.urlparse(url).scheme
@@ -46,7 +56,7 @@ def _http_get(url, timeout=10, attempts=3):
     for attempt in range(attempts):
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return resp.read().decode("utf-8", "replace")
+                return _read_bounded(resp).decode("utf-8", "replace")
         except urllib.error.HTTPError as exc:
             if exc.code < 500:
                 raise
@@ -435,7 +445,7 @@ def _sound_http(url, referer=None, timeout=20):
         headers["Referer"] = referer
     req = urllib.request.Request(url, headers=headers)
     with _sound_session().open(req, timeout=timeout) as resp:
-        return resp.read()
+        return _read_bounded(resp)
 
 
 def _is_mp3(data):
