@@ -19,6 +19,7 @@ import datetime
 import hashlib
 import hmac
 import os
+import sqlite3
 import time
 
 from fastapi import FastAPI, HTTPException, Request, Response
@@ -42,7 +43,9 @@ from vocapp_core.lookup import (
     lookup_myanmar_detailed,
     search_ornagai,
 )
+from vocapp_core.pg import DatabaseError
 from vocapp_core.text_utils import (
+    _HANZI_RE,
     looks_like_zawgyi,
     normalize_chinese_entry,
     normalize_myanmar_text,
@@ -109,6 +112,31 @@ async def _lifespan(_app):
 
 
 app = FastAPI(title="VocApp Web", lifespan=_lifespan)
+
+_OFFLINE_DETAIL = {
+    "code": "offline",
+    "message": "Home server မချိတ်ဆက်နိုင်ပါ — ဖတ်ရုံသက်သက်သာ "
+               "အသုံးပြုနိုင်ပါသည်။ Server ပြန်လာမှ ပြင်ဆင်/ဖျက်နိုင်ပါမည်။",
+}
+
+
+@app.exception_handler(sqlite3.Error)
+async def _database_error_handler(_request, exc):
+    """Map backend failures to a clean JSON response instead of a 500.
+
+    A PostgreSQL failure mid-request (DatabaseError, already rolled back and
+    degraded to the fallback by db_session) or a write hitting the read-only
+    fallback is reported as 503 "offline" — the same contract as
+    ``_ensure_writable``. Anything else stays a 500 with a generic detail.
+    """
+    if (isinstance(exc, DatabaseError) or db_read_only()
+            or "readonly" in str(exc).lower()):
+        return JSONResponse(
+            status_code=503, content={"detail": dict(_OFFLINE_DETAIL)})
+    return JSONResponse(
+        status_code=500,
+        content={"detail": {"code": "db_error",
+                            "message": "database error"}})
 
 
 @app.middleware("http")
@@ -241,13 +269,7 @@ def _ensure_writable():
     write endpoint stops here instead of touching the local file.
     """
     if db_read_only():
-        raise HTTPException(
-            status_code=503,
-            detail={
-                "code": "offline",
-                "message": "Home server မချိတ်ဆက်နိုင်ပါ — ဖတ်ရုံသက်သက်သာ "
-                           "အသုံးပြုနိုင်ပါသည်။ Server ပြန်လာမှ ပြင်ဆင်/ဖျက်နိုင်ပါမည်။",
-            })
+        raise HTTPException(status_code=503, detail=dict(_OFFLINE_DETAIL))
 
 
 # --------------------------------------------------------------------------
@@ -449,13 +471,25 @@ def word_breakdown(word_id: int):
     if not data:
         raise HTTPException(status_code=404, detail="no chinese breakdown")
     chinese, myanmar, mode, entries, rows = data
+    needed = set()
+    for row in rows:
+        raw = row[2] or ""
+        if raw:
+            needed.add(raw)
+            needed.update(_HANZI_RE.findall(raw))
     sources, simplified = {}, {}
-    with db_session() as conn:
-        for hanzi, source, simp in conn.execute(
-                "SELECT hanzi, source, simplified FROM hanzi"):
-            sources[hanzi] = source or ""
-            if simp and simp != hanzi:
-                simplified[hanzi] = simp
+    if needed:
+        with db_session() as conn:
+            wanted = sorted(needed)
+            for start in range(0, len(wanted), 500):
+                chunk = wanted[start:start + 500]
+                for hanzi, source, simp in conn.execute(
+                        "SELECT hanzi, source, simplified FROM hanzi "
+                        "WHERE hanzi IN (%s)" % ",".join("?" * len(chunk)),
+                        chunk):
+                    sources[hanzi] = source or ""
+                    if simp and simp != hanzi:
+                        simplified[hanzi] = simp
     return {
         "chinese": chinese,
         "word_myanmar": myanmar,
@@ -502,6 +536,11 @@ def curate_gloss(char: str, body: dict):
     tombstone-persists nothing (auto-suggestion only targets existing rows).
     """
     _ensure_writable()
+    if not _HANZI_RE.fullmatch(char):
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "invalid_char",
+                    "message": "တရုတ်စာလုံး တစ်လုံးသာ ပို့ရပါမည်။"})
     myanmar = normalize_myanmar_text(str(body.get("myanmar") or ""))
     if myanmar == "-":
         myanmar = ""

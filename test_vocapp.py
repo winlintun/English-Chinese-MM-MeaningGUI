@@ -214,6 +214,37 @@ class TestDatabaseAndBreakdown(_TempDbMixin, unittest.TestCase):
         self.assertNotEqual(fp1, fp2)
         self.assertNotEqual(fp2, fp3)
 
+    def test_fingerprint_changes_when_sound_bytes_replaced(self):
+        self._seed_sample_words()
+        with vocapp.db_session() as conn:
+            conn.execute("UPDATE words SET sound=? WHERE id=1", (b"ID3-aaa",))
+            conn.commit()
+            fp1 = vocapp._db_data_fingerprint(conn)
+            conn.execute("UPDATE words SET sound=? WHERE id=1", (b"ID3-bbb",))
+            conn.commit()
+            fp2 = vocapp._db_data_fingerprint(conn)
+        self.assertNotEqual(fp1, fp2)
+
+    def test_hanzi_glosses_can_be_limited_to_needed_chars(self):
+        self._seed_sample_words()
+        with vocapp.db_session() as conn:
+            glosses = vocapp._hanzi_glosses(conn, {"成"})
+        self.assertEqual(set(glosses), {"成"})
+
+    def test_db_session_rolls_back_uncommitted_work_on_error(self):
+        self._seed_sample_words()
+        with self.assertRaises(RuntimeError):
+            with vocapp.db_session() as conn:
+                conn.execute(
+                    "INSERT INTO words (english, myanmar, category) VALUES (?,?,?)",
+                    ("ghost", "မရှိ", "TOEIC"))
+                raise RuntimeError("boom")
+        with vocapp.db_session() as conn:
+            count = conn.execute(
+                "SELECT COUNT(*) FROM words WHERE english='ghost'"
+            ).fetchone()[0]
+        self.assertEqual(count, 0)
+
     def test_db_session_enables_foreign_keys_and_cascades_delete(self):
         self._seed_sample_words()
         with vocapp.db_session() as conn:

@@ -311,6 +311,37 @@ class TestBackendFallback(_TempDbMixin, unittest.TestCase):
         self.assertEqual(backend["mode"], "sqlite")
         self.assertTrue(backend["read_only"])
 
+    def test_fresh_clone_mirror_refresh_copies_and_arms_marker(self):
+        # Simulate a fresh clone: no local SQLite file, no mirror marker.
+        for path in (vocapp.DB_FILE, vocapp.DB_FILE + ".pg-mirror.sha256"):
+            if os.path.exists(path):
+                os.remove(path)
+
+        def fake_copy(_pg_conn, sqlite_conn):
+            sqlite_conn.execute(
+                "INSERT INTO hanzi (hanzi, source) VALUES (?, ?)",
+                ("成", "curated"))
+
+        with mock.patch.object(
+                core_pg, "copy_pg_to_sqlite", side_effect=fake_copy):
+            self.assertTrue(core_db._refresh_sqlite_mirror(object()))
+        self.assertTrue(os.path.exists(vocapp.DB_FILE))
+        self.assertTrue(os.path.exists(vocapp.DB_FILE + ".pg-mirror.sha256"))
+        conn = sqlite3.connect(vocapp.DB_FILE)
+        try:
+            self.assertEqual(
+                conn.execute("SELECT hanzi FROM hanzi").fetchall(), [("成",)])
+        finally:
+            conn.close()
+        # A genuinely dirty local mirror is still protected by the guard.
+        conn = sqlite3.connect(vocapp.DB_FILE)
+        conn.execute("INSERT INTO hanzi (hanzi, source) VALUES ('貓', 'curated')")
+        conn.commit()
+        conn.close()
+        with mock.patch.object(core_pg, "copy_pg_to_sqlite") as copy:
+            self.assertFalse(core_db._refresh_sqlite_mirror(object()))
+        self.assertEqual(copy.call_count, 0)
+
     def test_backup_not_touched_in_fallback(self):
         # The rolling backup writes files; in read-only mode it must be
         # skipped so the fallback copy stays exactly as it is.

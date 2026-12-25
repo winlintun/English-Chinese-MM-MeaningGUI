@@ -456,6 +456,33 @@ class TestWebBreakdown(_WebServerMixin, unittest.TestCase):
         self.assertEqual(hanzi_mm[1], "curated")
         self.assertEqual(snap[0], "ပြီးစီးသော")
 
+    def test_curate_char_gloss_rejects_non_hanzi_input(self):
+        for bad in ("AB", "a", "%20"):
+            status, data = self.http(
+                "POST", "/api/hanzi/%s/gloss" % urllib.parse.quote(bad),
+                {"myanmar": "စမ်း"})
+            self.assertEqual(status, 400, bad)
+            self.assertEqual(data["detail"]["code"], "invalid_char")
+
+    def test_breakdown_only_returns_relevant_hanzi_meta(self):
+        with vocapp.db_session() as conn:
+            conn.execute(
+                "INSERT INTO hanzi (hanzi, pinyin, source) VALUES (?,?,?)",
+                ("貓", "māo", "curated"))
+            conn.commit()
+        status, data = self.http("GET", "/api/words/1/breakdown")
+        self.assertEqual(status, 200)
+        self.assertNotIn("貓", data["sources"])
+        self.assertNotIn("貓", data["simplified"])
+
+    def test_database_error_maps_to_503_offline(self):
+        with mock.patch.object(
+                vocapp_web, "load_word_breakdown",
+                side_effect=vocapp_web.DatabaseError("server died")):
+            status, data = self.http("GET", "/api/words/1/breakdown")
+        self.assertEqual(status, 503)
+        self.assertEqual(data["detail"]["code"], "offline")
+
     def test_tombstone_on_unknown_char_is_not_persisted(self):
         # '-' means "explicitly no gloss"; unknown chars have nothing to block
         status, data = self.http(

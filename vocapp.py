@@ -300,10 +300,15 @@ class ChineseBreakdownDialog(QDialog):
             QMessageBox.information(self, "Server offline", notice)
             return
         mode = "whole" if whole else "auto"
-        with db_session() as conn:
-            conn.execute("UPDATE words SET breakdown_mode=? WHERE id=?", (mode, self._word_id))
-            rebuild_word_chars(conn, [self._word_id])
-            conn.commit()
+        try:
+            with db_session() as conn:
+                conn.execute("UPDATE words SET breakdown_mode=? WHERE id=?",
+                             (mode, self._word_id))
+                rebuild_word_chars(conn, [self._word_id])
+                conn.commit()
+        except sqlite3.Error as exc:
+            QMessageBox.critical(self, "သိမ်းမရပါ", f"ပုံစံ မပြောင်းနိုင်ပါ —\n{exc}")
+            return
         self._mode = mode
         self._reload()
 
@@ -314,9 +319,13 @@ class ChineseBreakdownDialog(QDialog):
         if notice:
             QMessageBox.information(self, "Server offline", notice)
             return
-        with db_session() as conn:
-            rebuild_word_chars(conn, [self._word_id])
-            conn.commit()
+        try:
+            with db_session() as conn:
+                rebuild_word_chars(conn, [self._word_id])
+                conn.commit()
+        except sqlite3.Error as exc:
+            QMessageBox.critical(self, "သိမ်းမရပါ", f"ပြန်လည်တွက်ချက်မရပါ —\n{exc}")
+            return
         self._reload()
 
     def _save_gloss(self, char, myanmar):
@@ -1443,10 +1452,14 @@ class VocabApp(QMainWindow):
         if not cn:
             QMessageBox.warning(self, "သတိပေးချက်", "ပထမ တရုတ်အဓိပ္ပာယ် ရိုက်ထည့်ပါ။")
             return
-        with db_session() as conn:
-            conn.execute("UPDATE words SET chinese=? WHERE id=?", (cn, word_id))
-            rebuild_word_chars(conn, [word_id])
-            conn.commit()
+        try:
+            with db_session() as conn:
+                conn.execute("UPDATE words SET chinese=? WHERE id=?", (cn, word_id))
+                rebuild_word_chars(conn, [word_id])
+                conn.commit()
+        except sqlite3.Error as exc:
+            QMessageBox.critical(self, "သိမ်းမရပါ", f"တရုတ်စာ မသိမ်းနိုင်ပါ —\n{exc}")
+            return
         self.ent_cn.clear()
         self.load_words()
         self.status_label.setText(f"#{word_id} စကားလုံးသို့ တရုတ်စာ ထည့်ပြီး")
@@ -1559,11 +1572,15 @@ class VocabApp(QMainWindow):
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
-        with db_session() as conn:
-            # PRAGMA foreign_keys = ON ensures ON DELETE CASCADE removes word_chars rows.
-            conn.executemany("DELETE FROM words WHERE id=?",
-                             [(word_id,) for word_id in ids])
-            conn.commit()
+        try:
+            with db_session() as conn:
+                # PRAGMA foreign_keys = ON ensures ON DELETE CASCADE removes word_chars rows.
+                conn.executemany("DELETE FROM words WHERE id=?",
+                                 [(word_id,) for word_id in ids])
+                conn.commit()
+        except sqlite3.Error as exc:
+            QMessageBox.critical(self, "ဖျက်မရပါ", f"စကားလုံး မဖျက်နိုင်ပါ —\n{exc}")
+            return
         self._refresh_filter_options()
         self.load_words()
         self.status_label.setText(f"စကားလုံး {len(ids)} လုံး ဖျက်ပြီး")
@@ -1597,9 +1614,15 @@ class VocabApp(QMainWindow):
             clauses.append(clause)
             params.extend(search_params)
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        # Only the presence of audio is needed for the list's 🔊 column —
+        # never pull the MP3 BLOBs (14+ MB across the table) into memory.
+        select_cols = [
+            "(words.sound IS NOT NULL)" if column == "sound" else column
+            for column in self.tree_columns
+        ]
         with db_session() as conn:
             rows = conn.execute(
-                f"SELECT {', '.join(self.tree_columns)} FROM words {where} ORDER BY {sql_order}",
+                f"SELECT {', '.join(select_cols)} FROM words {where} ORDER BY {sql_order}",
                 params,
             ).fetchall()
         return rows

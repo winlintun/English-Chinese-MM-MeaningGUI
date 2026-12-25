@@ -23,10 +23,16 @@ SQLite file too — this script is the explicit way to reconcile.
 """
 import argparse
 import os
+import re
 import sys
 
 from vocapp_core import db as core_db
 from vocapp_core import pg as core_pg
+
+
+def _redact_url(url):
+    """Hide the password portion of a connection URL for printing/logging."""
+    return re.sub(r"(://[^:/@]+:)[^@]*@", r"\1***@", url or "")
 
 
 def _print_counts(label, counts):
@@ -101,7 +107,7 @@ def main():
 
     db_path = core_db.current_db_file()
     print("Local file : %s" % db_path)
-    print("Server     : %s" % url)
+    print("Server     : %s" % _redact_url(url))
 
     pg_conn = core_pg.open_pg_connection(url)
     try:

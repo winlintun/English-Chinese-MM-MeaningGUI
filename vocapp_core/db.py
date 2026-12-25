@@ -134,10 +134,24 @@ def db_session(db_path=None, timeout=30.0):
     and copy engines); without one, the configured PostgreSQL backend
     serves the session, falling back to the local SQLite file —
     read-only when the server is unreachable.
+
+    Uncommitted work is rolled back on any exception. A PostgreSQL
+    failure mid-session degrades the backend to the read-only fallback
+    before the error propagates (callers still see a sqlite3.Error).
     """
     conn = _open_session(db_path=db_path, timeout=timeout)
     try:
         yield conn
+    except BaseException as exc:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        if (isinstance(exc, core_pg.DatabaseError)
+                and getattr(conn, "dialect", None) == "postgres"):
+            _enter_fallback(
+                "session failed talking to the server (%s)" % exc)
+        raise
     finally:
         conn.close()
 
@@ -155,12 +169,30 @@ def insert_returning_id(conn, sql, params):
     return conn.execute(sql, params).lastrowid
 
 
-def _hanzi_glosses(conn):
-    """Load the shared per-character dictionary: hanzi char -> info dict."""
+def _hanzi_glosses(conn, chars=None):
+    """Load the shared per-character dictionary: hanzi char -> info dict.
+
+    ``chars`` limits the lookup to the characters a single-word rebuild
+    actually needs (the whole hanzi table is only read for full rebuilds).
+    """
+    base = ("SELECT hanzi, simplified, pinyin, english, myanmar, "
+            "reading_note, source FROM hanzi")
+    if chars is None:
+        rows = conn.execute(base)
+    else:
+        wanted = sorted({ch for ch in chars if ch})
+        if not wanted:
+            return {}
+        fetched = []
+        for start in range(0, len(wanted), 500):
+            chunk = wanted[start:start + 500]
+            fetched.extend(conn.execute(
+                base + " WHERE hanzi IN (%s)" % ",".join("?" * len(chunk)),
+                chunk,
+            ).fetchall())
+        rows = fetched
     glosses = {}
-    for row in conn.execute(
-        "SELECT hanzi, simplified, pinyin, english, myanmar, reading_note, source FROM hanzi"
-    ):
+    for row in rows:
         glosses[row[0]] = {
             "simplified": row[1] or "",
             "pinyin": row[2] or "",
@@ -211,12 +243,12 @@ def _entry_rows(entry, glosses, whole):
 
 def rebuild_word_chars(conn, word_ids=None):
     """(Re)compute word_chars rows from words.chinese + the hanzi dictionary."""
-    glosses = _hanzi_glosses(conn)
     if word_ids is None:
         words = conn.execute(
             "SELECT id, chinese, breakdown_mode FROM words "
             "WHERE chinese IS NOT NULL AND chinese != ''"
         ).fetchall()
+        glosses = _hanzi_glosses(conn)
     else:
         words = []
         for start in range(0, len(word_ids), 500):
@@ -228,6 +260,14 @@ def rebuild_word_chars(conn, word_ids=None):
                     chunk,
                 ).fetchall()
             )
+        needed = set()
+        for _word_id, chinese, _mode in words:
+            for entry in split_chinese_entries(chinese or ""):
+                chars = _HANZI_RE.findall(entry["core"])
+                needed.update(chars)
+                needed.add(entry["core"])
+                needed.add("".join(chars))
+        glosses = _hanzi_glosses(conn, needed)
     changed = 0
     for word_id, chinese, mode in words:
         computed = []
@@ -257,8 +297,7 @@ def rebuild_word_chars(conn, word_ids=None):
     return changed
 
 
-def load_word_breakdown(word_id):
-    """Everything the breakdown dialog needs for one word."""
+def _load_word_breakdown_once(word_id):
     with db_session() as conn:
         row = conn.execute(
             "SELECT chinese, myanmar, breakdown_mode FROM words WHERE id=?", (word_id,)
@@ -278,12 +317,19 @@ def load_word_breakdown(word_id):
             except sqlite3.Error:
                 # Read-only fallback (or a busy file): compute the breakdown
                 # in memory so the view still works without persisting.
-                glosses = _hanzi_glosses(conn)
+                # A dead PostgreSQL connection raises again here and is
+                # handled by the retry wrapper below.
+                chars = {
+                    ch for entry in split_chinese_entries(chinese)
+                    for ch in _HANZI_RE.findall(entry["core"])
+                }
+                glosses = _hanzi_glosses(conn, chars)
                 rows = []
                 for entry in split_chinese_entries(chinese):
-                    chars = _HANZI_RE.findall(entry["core"])
+                    chars_entry = _HANZI_RE.findall(entry["core"])
                     whole = (mode == "whole") or (
-                        len(chars) > 1 and any(ch not in glosses for ch in chars)
+                        len(chars_entry) > 1
+                        and any(ch not in glosses for ch in chars_entry)
                     )
                     for entry_row in _entry_rows(entry, glosses, whole):
                         rows.append((entry["entry_index"],) + entry_row)
@@ -294,6 +340,20 @@ def load_word_breakdown(word_id):
                     (word_id,),
                 ).fetchall()
         return chinese, myanmar, mode, split_chinese_entries(chinese), rows
+
+
+def load_word_breakdown(word_id):
+    """Everything the breakdown dialog needs for one word.
+
+    Retries once on the local fallback if the PostgreSQL session dies
+    mid-request (``db_session`` has already switched backends).
+    """
+    try:
+        return _load_word_breakdown_once(word_id)
+    except core_pg.DatabaseError:
+        if not db_read_only():
+            return _load_word_breakdown_once(word_id)
+        raise
 
 
 def get_sound(word_id):
@@ -311,10 +371,11 @@ def store_sound(word_id, data):
 
 def _harden_db_permissions():
     """Restrict the database file to the current user only."""
-    try:
-        os.chmod(current_db_file(), 0o600)
-    except OSError:
-        pass
+    for path in (current_db_file(), current_backup_files()[0]):
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
 
 
 def _db_data_fingerprint(conn):
@@ -330,6 +391,14 @@ def _db_data_fingerprint(conn):
         "SELECT COUNT(*) FROM words WHERE sound IS NOT NULL"
     ).fetchone()[0]
     hasher.update(("sound=%d" % sound_count).encode("utf-8"))
+    # Hash the actual audio bytes too: replacing audio without changing the
+    # count must still refresh the backup.
+    for word_id, data in conn.execute(
+        "SELECT id, sound FROM words WHERE sound IS NOT NULL ORDER BY id"
+    ):
+        blob = bytes(data or b"")
+        hasher.update(repr((word_id, len(blob))).encode("utf-8"))
+        hasher.update(hashlib.sha256(blob).digest())
     for row in conn.execute(
         "SELECT word_id, entry_index, position, hanzi, pinyin, english, myanmar, note "
         "FROM word_chars ORDER BY word_id, entry_index, position"
@@ -375,6 +444,11 @@ def backup_database_if_changed():
             destination.close()
         with open(backup_hash_file, "w", encoding="utf-8") as handle:
             handle.write(fingerprint)
+        for path in (backup_file, backup_hash_file):
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
         print("Database changed — backup updated")
         return True
     except Exception as exc:
@@ -639,6 +713,10 @@ def _refresh_sqlite_mirror(pg_conn, force=False):
     """
     db_path = current_db_file()
     marker_file = _mirror_marker_file()
+    had_local = os.path.isfile(db_path) and os.path.getsize(db_path) > 0
+    # A fresh clone (or an earlier failed refresh) has no usable schema yet:
+    # create/migrate it so the fingerprint query works and the copy can land.
+    _init_sqlite(backup=False)
     conn = connect_db(db_path=db_path)
     try:
         current = _db_data_fingerprint(conn)
@@ -646,7 +724,13 @@ def _refresh_sqlite_mirror(pg_conn, force=False):
         if os.path.exists(marker_file):
             with open(marker_file, "r", encoding="utf-8") as handle:
                 stored = handle.read().strip()
-        if stored != current and not force:
+        local_empty = all(
+            conn.execute("SELECT COUNT(*) FROM %s" % table).fetchone()[0] == 0
+            for table in ("words", "hanzi", "word_chars"))
+        # No marker + an empty/absent local file is a virgin mirror, not a
+        # dirty one: overwrite it with the server copy and arm the marker.
+        fresh_mirror = stored is None and (not had_local or local_empty)
+        if stored != current and not force and not fresh_mirror:
             print("Local SQLite file changed since the last sync — mirror "
                   "refresh skipped (run migrate_sqlite_to_postgres.py "
                   "--push or --mirror to reconcile)")
